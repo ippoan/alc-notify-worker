@@ -11,11 +11,12 @@
 //! POST は宛先の作成・グループの作成・メンバーへの追加を 1 transaction で行う。
 //! 宛先・グループ全体の口 (`/api/notify/recipients`・`/api/notify/groups`) と違い、扱うのはこのグループとメールの宛先だけなので、
 //! auth-worker は運行管理者席の鍵にもこの口だけを開けられる。この Worker は role を見ない (crate の方針)。
+//! 3 つの口とも `?dev=1` のときは開発用のグループ [`ALERT_GROUP_DEV`] を読み書きする (開発用の端末の検知の宛先。本番のグループとは独立)。
 //! メールの宛先の確認は要らない (送信は Cloudflare Email Sending)。ログは固定の語だけ (メール・名前・tenant_id を出さない)。
 
 use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
@@ -33,6 +34,27 @@ pub const ALERT_MAIL_ONE_PATH: &str = "/api/notify/alert-mail/{recipient_id}";
 
 /// 検知メールの宛先のグループの名前 (alc-measurements-worker の `alert::ALERT_GROUP` と同じ)
 pub const ALERT_GROUP: &str = "アルコール検知";
+
+/// 開発用の端末の検知メールの宛先のグループ (alc-measurements-worker の `alert::ALERT_GROUP_DEV` と同じ)。
+/// 3 つの口とも `?dev=1` のときはこちらを読み書きする
+pub const ALERT_GROUP_DEV: &str = "アルコール検知 (開発用)";
+
+/// 3 つの口の query。`dev=1` のときだけ開発用のグループ
+#[derive(Debug, Default, Deserialize)]
+pub struct GroupQuery {
+    pub dev: Option<String>,
+}
+
+impl GroupQuery {
+    /// 読み書きするグループの名前
+    pub fn group(&self) -> &'static str {
+        if self.dev.as_deref() == Some("1") {
+            ALERT_GROUP_DEV
+        } else {
+            ALERT_GROUP
+        }
+    }
+}
 
 pub mod sql {
     /// メールの宛先 (provider `email`) と、グループ `$2` のメンバーか。`$3` が NULL なら全員、UUID ならその 1 人。
@@ -173,13 +195,17 @@ pub fn router() -> Router<NotifyState> {
         .route(ALERT_MAIL_ONE_PATH, put(set_member))
 }
 
-pub async fn load(pg: &mut PgClient, tenant_id: Uuid) -> Result<Listing, Error> {
+pub async fn load(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    group: &'static str,
+) -> Result<Listing, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let group_exists: bool = tx
                 .query_typed_one(
                     sql::GROUP_EXISTS,
-                    &[(&tenant_id, Type::UUID), (&ALERT_GROUP, Type::TEXT)],
+                    &[(&tenant_id, Type::UUID), (&group, Type::TEXT)],
                 )
                 .await?
                 .get(0);
@@ -189,7 +215,7 @@ pub async fn load(pg: &mut PgClient, tenant_id: Uuid) -> Result<Listing, Error> 
                     sql::LIST,
                     &[
                         (&tenant_id, Type::UUID),
-                        (&ALERT_GROUP, Type::TEXT),
+                        (&group, Type::TEXT),
                         (&none, Type::UUID),
                     ],
                 )
@@ -206,6 +232,7 @@ pub async fn load(pg: &mut PgClient, tenant_id: Uuid) -> Result<Listing, Error> 
 async fn save(
     pg: &mut PgClient,
     tenant_id: Uuid,
+    group: &'static str,
     name: String,
     email: String,
 ) -> Result<Saved, Error> {
@@ -233,22 +260,25 @@ async fn save(
                     (true, row.get(0))
                 }
             };
-            let group: Uuid = tx
+            let group_id: Uuid = tx
                 .query_typed_one(
                     sql::ENSURE_GROUP,
-                    &[(&tenant_id, Type::UUID), (&ALERT_GROUP, Type::TEXT)],
+                    &[(&tenant_id, Type::UUID), (&group, Type::TEXT)],
                 )
                 .await?
                 .get(0);
-            tx.execute_typed(sql::ADD_MEMBER, &[(&group, Type::UUID), (&id, Type::UUID)])
-                .await?;
+            tx.execute_typed(
+                sql::ADD_MEMBER,
+                &[(&group_id, Type::UUID), (&id, Type::UUID)],
+            )
+            .await?;
             let some = Some(id);
             let row = tx
                 .query_typed_one(
                     sql::LIST,
                     &[
                         (&tenant_id, Type::UUID),
-                        (&ALERT_GROUP, Type::TEXT),
+                        (&group, Type::TEXT),
                         (&some, Type::UUID),
                     ],
                 )
@@ -259,7 +289,13 @@ async fn save(
     .await
 }
 
-async fn member(pg: &mut PgClient, tenant_id: Uuid, id: Uuid, member: bool) -> Result<Put, Error> {
+async fn member(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    group: &'static str,
+    id: Uuid,
+    member: bool,
+) -> Result<Put, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let has_email: bool = tx
@@ -273,21 +309,24 @@ async fn member(pg: &mut PgClient, tenant_id: Uuid, id: Uuid, member: bool) -> R
                 return Ok(Put::NotFound);
             }
             if member {
-                let group: Uuid = tx
+                let group_id: Uuid = tx
                     .query_typed_one(
                         sql::ENSURE_GROUP,
-                        &[(&tenant_id, Type::UUID), (&ALERT_GROUP, Type::TEXT)],
+                        &[(&tenant_id, Type::UUID), (&group, Type::TEXT)],
                     )
                     .await?
                     .get(0);
-                tx.execute_typed(sql::ADD_MEMBER, &[(&group, Type::UUID), (&id, Type::UUID)])
-                    .await?;
+                tx.execute_typed(
+                    sql::ADD_MEMBER,
+                    &[(&group_id, Type::UUID), (&id, Type::UUID)],
+                )
+                .await?;
             } else {
                 tx.execute_typed(
                     sql::REMOVE_MEMBER,
                     &[
                         (&tenant_id, Type::UUID),
-                        (&ALERT_GROUP, Type::TEXT),
+                        (&group, Type::TEXT),
                         (&id, Type::UUID),
                     ],
                 )
@@ -302,9 +341,10 @@ async fn member(pg: &mut PgClient, tenant_id: Uuid, id: Uuid, member: bool) -> R
 async fn list(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
+    Query(q): Query<GroupQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let mut pg = state.pg.lock().await;
-    let l = load(&mut pg, tenant.0)
+    let l = load(&mut pg, tenant.0, q.group())
         .await
         .map_err(|e| state.db_fail("alert mail list", &e))?;
     Ok(Json(
@@ -315,12 +355,13 @@ async fn list(
 async fn create(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
+    Query(q): Query<GroupQuery>,
     Json(input): Json<CreateInput>,
 ) -> Result<(StatusCode, Json<AlertRecipient>), Response> {
     let (name, email) = validate(&input)
         .map_err(|w| (StatusCode::BAD_REQUEST, Json(json!({ "error": w }))).into_response())?;
     let mut pg = state.pg.lock().await;
-    let Saved(created, r) = save(&mut pg, tenant.0, name, email)
+    let Saved(created, r) = save(&mut pg, tenant.0, q.group(), name, email)
         .await
         .map_err(|e| state.db_fail("alert mail create", &e).into_response())?;
     let status = if created {
@@ -335,10 +376,11 @@ async fn set_member(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<Uuid>,
+    Query(q): Query<GroupQuery>,
     Json(input): Json<MemberInput>,
 ) -> StatusCode {
     let mut pg = state.pg.lock().await;
-    match member(&mut pg, tenant.0, id, input.member).await {
+    match member(&mut pg, tenant.0, q.group(), id, input.member).await {
         Ok(Put::Done) => StatusCode::NO_CONTENT,
         Ok(Put::NotFound) => StatusCode::NOT_FOUND,
         Err(e) => state.db_fail("alert mail member", &e),
@@ -348,6 +390,17 @@ async fn set_member(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_query_selects_the_dev_group() {
+        let q = |dev: Option<&str>| GroupQuery {
+            dev: dev.map(str::to_owned),
+        };
+        assert_eq!(q(Some("1")).group(), "アルコール検知 (開発用)");
+        for other in [None, Some("0"), Some("true"), Some("")] {
+            assert_eq!(q(other).group(), "アルコール検知", "{other:?}");
+        }
+    }
 
     #[test]
     fn email_shape() {

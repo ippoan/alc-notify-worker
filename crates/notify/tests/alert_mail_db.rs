@@ -284,3 +284,52 @@ async fn db_failure_is_500_with_fixed_logs() {
         assert!(!logs[0].contains("secret") && !logs[0].contains(&t.to_string()));
     }
 }
+
+#[tokio::test]
+async fn dev_query_edits_a_separate_dev_group() {
+    let app = app().await;
+    let t = tenant().await;
+    let dev_path = format!("{PATH}?dev=1");
+
+    // ?dev=1 で足すと開発用のグループにだけ入る
+    let created = call(
+        &app,
+        "POST",
+        &dev_path,
+        Some(t),
+        Some(json!({"name": "開発", "email": "dev@example.com"})),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    assert_eq!(created.json()["member"], json!(true));
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+
+    let dev_list = call(&app, "GET", &dev_path, Some(t), None).await.json();
+    assert_eq!(dev_list["group_exists"], json!(true));
+    assert_eq!(dev_list["recipients"][0]["member"], json!(true));
+
+    // 本番のグループは作られず、同じ宛先も本番ではメンバーでない
+    let prod = listing(&app, t).await;
+    assert_eq!(prod["group_exists"], json!(false));
+    assert_eq!(prod["recipients"][0]["id"], json!(id));
+    assert_eq!(prod["recipients"][0]["member"], json!(false));
+    assert_eq!(groups_named(&app, t).await, 0);
+
+    // 本番に入れても開発用のメンバーはそのまま。開発用から外しても本番は残る
+    assert_eq!(put_member(&app, t, &id, true).await, 204);
+    let dev_put = call(
+        &app,
+        "PUT",
+        &format!("{PATH}/{id}?dev=1"),
+        Some(t),
+        Some(json!({"member": false})),
+    )
+    .await;
+    assert_eq!(dev_put.status, 204);
+    assert_eq!(
+        listing(&app, t).await["recipients"][0]["member"],
+        json!(true)
+    );
+    let dev_list = call(&app, "GET", &dev_path, Some(t), None).await.json();
+    assert_eq!(dev_list["recipients"][0]["member"], json!(false));
+}
