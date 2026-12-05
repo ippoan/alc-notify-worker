@@ -7,8 +7,7 @@
 //!
 //! LINE WORKS の API は ippoan/alc-lineworks-worker を Service Binding `ALC_LINEWORKS` で呼ぶ ([`lineworks`])。
 //! 秘密値 `SSO_ENCRYPTION_KEY` (Secrets Store) は line-config の POST・LINE の webhook・配信の口でだけ、`INTERNAL_SHARED_SECRET`
-//! (Secrets Store、viewer の register-view の認証) は配信の口でだけ引く。`CF_EMAIL_ROUTING_TOKEN` (Secrets Store) と
-//! `CF_ACCOUNT_ID` (`[vars]`) (Cloudflare Email Routing の送り先の登録) は宛先の保存と email-status の口でだけ引く ([`email_routing`])。配信の外への POST (LINE・viewer) は [`http`]。
+//! (Secrets Store、viewer の register-view の認証) は配信の口でだけ引く。配信の外への POST (LINE・viewer) は [`http`]。
 //! 文書のファイル (閲覧の preview・download と黒塗りの JPEG) は R2 の binding `NOTIFY_R2` ([`r2`])。
 //!
 //! 抽出・黒塗り (W8c-2) は Cloudflare Queues の binding `NOTIFY_DOCS_QUEUE` へ積み ([`queue`])、同じ worker の
@@ -22,7 +21,6 @@
 
 mod bus;
 mod db;
-mod email_routing;
 mod http;
 mod lineworks;
 mod queue;
@@ -37,7 +35,6 @@ use axum::http::{HeaderValue, Method, Response, StatusCode};
 use futures_util::lock::Mutex;
 use notify::background::{Background, Broadcaster, Outcome};
 use notify::distribute::{is_distribute_request, Outbound};
-use notify::email_routing::{needs_email_routing, EmailRoutingApi};
 use notify::jobs::{Job, SharedQueue};
 use notify::line::{LineEndpoints, LineTokenCache};
 use notify::line_config::LINE_CONFIG_PATH;
@@ -52,7 +49,6 @@ use worker::{
 };
 
 use crate::bus::BusBinding;
-use crate::email_routing::{CloudflareEmailRouting, NoEmailRouting};
 use crate::http::WorkerHttp;
 use crate::lineworks::{LineworksBinding, NoLineworks};
 use crate::queue::{NoQueue, QueueBinding};
@@ -68,11 +64,6 @@ const ALC_LINEWORKS_BINDING: &str = "ALC_LINEWORKS";
 const INTERNAL_SHARED_SECRET_BINDING: &str = "INTERNAL_SHARED_SECRET";
 /// viewer の Worker (ippoan/nuxt-notify) の公開 URL (wrangler.toml の vars)
 const NOTIFY_FRONTEND_URL_VAR: &str = "NOTIFY_FRONTEND_URL";
-
-/// Cloudflare Email Routing の API の token (Secrets Store。権限は Email Routing Addresses Edit)
-const CF_EMAIL_ROUTING_TOKEN_BINDING: &str = "CF_EMAIL_ROUTING_TOKEN";
-/// Cloudflare の account ID (wrangler.toml の vars。他の Worker と同じく平文)
-const CF_ACCOUNT_ID_BINDING: &str = "CF_ACCOUNT_ID";
 
 /// 文書のファイルの R2 の binding (wrangler.toml の `[[r2_buckets]]`。本番と staging で別の bucket)。
 /// 無ければ preview は 503・download は 500 (rust の storage 無しと同じ)
@@ -113,27 +104,6 @@ fn lineworks_api(env: &Env) -> Arc<dyn LineworksApi> {
     match env.service(ALC_LINEWORKS_BINDING) {
         Ok(fetcher) => Arc::new(LineworksBinding::new(fetcher)),
         Err(_) => Arc::new(NoLineworks),
-    }
-}
-
-/// 宛先の保存と email-status の口でだけ token (Secrets Store) と account ID (vars) を引く。どちらかが無い・空・読めないときは
-/// 未設定 (Cloudflare は呼ばない)
-async fn email_routing_api(env: &Env, needed: bool) -> Arc<dyn EmailRoutingApi> {
-    if !needed {
-        return Arc::new(NoEmailRouting);
-    }
-    let account_id = env
-        .var(CF_ACCOUNT_ID_BINDING)
-        .ok()
-        .map(|v| v.to_string())
-        .filter(|v| !v.is_empty())
-        .map(Arc::from);
-    match (
-        secret(env, CF_EMAIL_ROUTING_TOKEN_BINDING).await,
-        account_id,
-    ) {
-        (Some(token), Some(account_id)) => Arc::new(CloudflareEmailRouting::new(token, account_id)),
-        _ => Arc::new(NoEmailRouting),
     }
 }
 
@@ -202,8 +172,6 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
     } else {
         None
     };
-    let email_routing =
-        email_routing_api(&env, needs_email_routing(req.method(), req.uri().path())).await;
     let outbound = Outbound {
         http: Arc::new(WorkerHttp),
         line_endpoints: LineEndpoints::default(),
@@ -218,7 +186,6 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
     let state = NotifyState {
         pg: Arc::new(Mutex::new(pg)),
         lineworks: lineworks_api(&env),
-        email_routing,
         sso_key,
         outbound,
         files: files(&env),
