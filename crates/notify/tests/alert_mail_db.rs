@@ -1,0 +1,243 @@
+//! アルコール検知メールの宛先の口 (`/api/notify/alert-mail`) を実 DB (`alc_api_rt`) で通す。
+
+mod support;
+
+use serde_json::{json, Value};
+use support::*;
+use uuid::Uuid;
+
+const PATH: &str = "/api/notify/alert-mail";
+const GROUP: &str = "アルコール検知";
+
+async fn listing(app: &App, t: Uuid) -> Value {
+    let got = call(app, "GET", PATH, Some(t), None).await;
+    assert_eq!(got.status, 200);
+    got.json()
+}
+
+async fn post(app: &App, t: Uuid, name: &str, email: &str) -> Got {
+    call(
+        app,
+        "POST",
+        PATH,
+        Some(t),
+        Some(json!({"name": name, "email": email})),
+    )
+    .await
+}
+
+async fn put_member(app: &App, t: Uuid, id: &str, member: bool) -> u16 {
+    call(
+        app,
+        "PUT",
+        &format!("{PATH}/{id}"),
+        Some(t),
+        Some(json!({"member": member})),
+    )
+    .await
+    .status
+}
+
+/// グループ「アルコール検知」の行数 (別の口で数える)
+async fn groups_named(app: &App, t: Uuid) -> usize {
+    let got = call(app, "GET", "/api/notify/groups", Some(t), None).await;
+    got.json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["name"] == GROUP)
+        .count()
+}
+
+#[tokio::test]
+async fn create_lists_and_toggles_membership() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+
+    // 初めはグループも宛先も無い
+    assert_eq!(
+        listing(&app, t).await,
+        json!({"group_exists": false, "recipients": []})
+    );
+
+    // メールの無い宛先 (LINE WORKS) は一覧に出ない
+    let lw = call(
+        &app,
+        "POST",
+        "/api/notify/recipients",
+        Some(t),
+        Some(json!({"name": "LW", "provider": "lineworks", "lineworks_user_id": "lw-1"})),
+    )
+    .await;
+    assert_eq!(lw.status, 201);
+
+    // 作るとグループもでき、メンバーに入る (前後の空白は落とす)
+    let created = post(&app, t, " 本多 ", " honda@example.com ").await;
+    assert_eq!(created.status, 201);
+    let h = created.json();
+    assert_eq!(
+        (
+            h["name"].clone(),
+            h["email"].clone(),
+            h["member"].clone(),
+            h["enabled"].clone()
+        ),
+        (
+            json!("本多"),
+            json!("honda@example.com"),
+            json!(true),
+            json!(true)
+        )
+    );
+    let hid = h["id"].as_str().unwrap().to_owned();
+    assert_eq!(groups_named(&app, t).await, 1);
+
+    // 同じメール (大文字小文字違い) は作らずにメンバーに入れて 200
+    assert_eq!(put_member(&app, t, &hid, false).await, 204);
+    let again = post(&app, t, "別名", "HONDA@example.com").await;
+    assert_eq!(again.status, 200);
+    assert_eq!(again.json()["id"], json!(hid));
+    assert_eq!(again.json()["member"], json!(true));
+
+    // 2 人目。一覧は名前の順・グループは 1 つのまま
+    let a = post(&app, t, "あ", "a@example.com").await.json();
+    let l = listing(&app, t).await;
+    assert_eq!(l["group_exists"], json!(true));
+    let names: Vec<&str> = l["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["あ", "本多"]);
+    assert_eq!(groups_named(&app, t).await, 1);
+
+    // 外す → member false。もう一度外しても 204
+    let aid = a["id"].as_str().unwrap();
+    assert_eq!(put_member(&app, t, aid, false).await, 204);
+    assert_eq!(put_member(&app, t, aid, false).await, 204);
+    let l = listing(&app, t).await;
+    assert_eq!(l["recipients"][0]["member"], json!(false));
+    // 入れ直す (2 回目も 204)
+    assert_eq!(put_member(&app, t, aid, true).await, 204);
+    assert_eq!(put_member(&app, t, aid, true).await, 204);
+    assert_eq!(
+        listing(&app, t).await["recipients"][0]["member"],
+        json!(true)
+    );
+
+    // メールの無い宛先・無い宛先・別 tenant の宛先は 404
+    let lwid = lw.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(put_member(&app, t, &lwid, true).await, 404);
+    assert_eq!(
+        put_member(&app, t, &Uuid::new_v4().to_string(), true).await,
+        404
+    );
+    assert_eq!(put_member(&app, other, aid, true).await, 404);
+    // 別 tenant からは見えない
+    assert_eq!(
+        listing(&app, other).await,
+        json!({"group_exists": false, "recipients": []})
+    );
+}
+
+#[tokio::test]
+async fn put_member_true_creates_group() {
+    let app = app().await;
+    let t = tenant().await;
+    // グループの無いところへ、既存のメールの宛先を入れる
+    let r = call(
+        &app,
+        "POST",
+        "/api/notify/recipients",
+        Some(t),
+        Some(json!({"name": "M", "provider": "email", "email": "m@example.com"})),
+    )
+    .await
+    .json();
+    assert_eq!(
+        listing(&app, t).await["recipients"][0]["member"],
+        json!(false)
+    );
+    assert_eq!(
+        put_member(&app, t, r["id"].as_str().unwrap(), true).await,
+        204
+    );
+    let l = listing(&app, t).await;
+    assert_eq!(l["group_exists"], json!(true));
+    assert_eq!(l["recipients"][0]["member"], json!(true));
+    // グループが無いときに外しても 204
+    let t2 = tenant().await;
+    let r2 = call(
+        &app,
+        "POST",
+        "/api/notify/recipients",
+        Some(t2),
+        Some(json!({"name": "N", "provider": "email", "email": "n@example.com"})),
+    )
+    .await
+    .json();
+    assert_eq!(
+        put_member(&app, t2, r2["id"].as_str().unwrap(), false).await,
+        204
+    );
+    assert_eq!(listing(&app, t2).await["group_exists"], json!(false));
+}
+
+#[tokio::test]
+async fn create_validation_is_400() {
+    let app = app().await;
+    let t = tenant().await;
+    for (name, email, word) in [
+        ("", "a@example.com", "name_required"),
+        ("x", " ", "email_required"),
+        ("x", "not-an-email", "invalid_email"),
+    ] {
+        let got = post(&app, t, name, email).await;
+        assert_eq!(got.status, 400, "{name:?} {email:?}");
+        assert_eq!(got.json(), json!({"error": word}));
+    }
+    // 欄が無くても 400 (空とみなす)
+    let got = call(&app, "POST", PATH, Some(t), Some(json!({}))).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (400, json!({"error": "name_required"}))
+    );
+    assert_eq!(listing(&app, t).await["recipients"], json!([]));
+}
+
+#[tokio::test]
+async fn db_failure_is_500_with_fixed_logs() {
+    let t = tenant().await;
+    let app = broken_app().await;
+    let id = Uuid::new_v4();
+    let cases: Vec<(&str, String, Option<Value>, &str)> = vec![
+        ("GET", PATH.into(), None, "alert mail list"),
+        (
+            "POST",
+            PATH.into(),
+            Some(json!({"name": "x", "email": "secret@example.com"})),
+            "alert mail create",
+        ),
+        (
+            "PUT",
+            format!("{PATH}/{id}"),
+            Some(json!({"member": true})),
+            "alert mail member",
+        ),
+    ];
+    for (method, path, body, what) in cases {
+        app.logs.lock().unwrap().clear();
+        let got = call(&app, method, &path, Some(t), body).await;
+        assert_eq!((got.status, got.body.len()), (500, 0), "{method} {path}");
+        let logs = app.logs.lock().unwrap().clone();
+        assert_eq!(logs.len(), 1, "{method} {path}");
+        assert!(
+            logs[0].starts_with(&format!("notify: {what} failed: db (")),
+            "{}",
+            logs[0]
+        );
+        assert!(!logs[0].contains("secret") && !logs[0].contains(&t.to_string()));
+    }
+}

@@ -2,6 +2,7 @@
 //!
 //! - [`recipients`] — 宛先の CRUD と一括登録 (`/api/notify/recipients`)
 //! - [`groups`] — 宛先のグループの CRUD とメンバー (`/api/notify/groups`)
+//! - [`alert_mail`] — アルコール検知メールの宛先 (グループ「アルコール検知」とメールの宛先だけ) の狭い口 (`/api/notify/alert-mail`)
 //! - [`line_config`] — LINE の設定 (`/api/notify/line-config`。秘密値は暗号化して保存)
 //! - [`channels`] — LINE WORKS の Bot が招かれたトークルームの一覧・削除・試し送信 (`/api/notify/lineworks/channels`)
 //! - [`lineworks`] — LINE WORKS の組織のメンバーとログイン状況 (`/api/notify/lineworks/users`・`/login-activity`)。
@@ -32,6 +33,7 @@
 //!
 //! 失敗の応答は rust と同じ (宛先・グループ・line-config は本文なしの status、LINE WORKS の口は `{"error": ...}`)。ログは固定の語と DB のエラーの kind だけ (識別子・入力の値を出さない)。
 
+pub mod alert_mail;
 pub mod background;
 pub mod channels;
 pub mod distribute;
@@ -104,6 +106,7 @@ impl NotifyState {
 pub fn router() -> Router<NotifyState> {
     Router::new()
         .merge(recipients::router())
+        .merge(alert_mail::router())
         .merge(groups::router())
         .merge(line_config::router())
         .merge(channels::router())
