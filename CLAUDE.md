@@ -7,13 +7,8 @@ notify の配信・宛先の Worker `alc-notify` (Refs ippoan/rust-alc-api#747)�
 呼び手は nuxt-notify の email-receiver の Service Binding (`NOTIFY`) だけ。**ingest を auth-worker の振り分け表 (`ALC_BINDING_ROUTES`) に載せない** (載せると外からどの tenant にも書ける)。
 
 いまの口 (path・method・JSON・status は rust と同じ。nuxt-notify と auth-worker がそのまま使う):
-- `/api/notify/recipients/{id}/resend-verification` (POST。本文なし。確認メールの再送。rust に無い口。admin だけ。無ければ作って `{status:"created"}`、
-  未確認なら消して作り直して `{status:"resent"}`、確認済みは消さず 409 `already_verified`。宛先なし 404・メールなし 400 `no_email`・Cloudflare 未設定 503 `not_configured`・
-  Cloudflare の失敗 502 `upstream_error`。消した後の作成の失敗はログの語が `recreate`。Cloudflare に再送の API が無いための代わり)
 - `/api/notify/recipients` (GET / POST。POST と PUT は provider が `line` / `lineworks` / `email` 以外なら 400 `invalid_provider`、
-  provider ごとの必須が空なら 400 `line_user_id_required` / `lineworks_user_id_required` / `email_required`。rust に無い検査)・`/bulk` (POST)・`/{id}` (GET / PUT / DELETE)・`/email-status` (GET。rust に無い口。
-  宛先のメールアドレスの Cloudflare Email Routing の送り先としての状態 `verified` / `pending` / `not_registered`。未設定なら `{configured:false}`)
-  **Cloudflare の送り先一覧 (`GET .../email/routing/addresses`) の応答の `result_info` は `total_pages` を持たない (資料と違う)。ページ数は `total_count` を 50 で割って数える。**
+  provider ごとの必須が空なら 400 `line_user_id_required` / `lineworks_user_id_required` / `email_required`。rust に無い検査)・`/bulk` (POST)・`/{id}` (GET / PUT / DELETE)
 - `/api/notify/employees` (GET。rust に無い口。社員マスタの `[{id, name, code, role}]` (role = 役割の配列 `driver`/`manager`/`admin`。血圧の日報を受け取れるのは manager・admin)。削除済みを除く・社員コードの順。admin だけ。宛先の画面の選択肢)
 - 宛先の応答は `employee_id` (社員マスタの社員。null か UUID。migration 184) を持つ。PUT で `employee_id` を UUID にすれば結び付け・`null` で解除・送らなければ変えない
   (admin だけ。他の宛先に結び付いた社員は 409 `employee_already_linked`、この tenant に無い・削除済みは 400 `employee_not_found`)。
@@ -67,10 +62,7 @@ notify の配信・宛先の Worker `alc-notify` (Refs ippoan/rust-alc-api#747)�
 - `/api/notify/documents/{id}/distribute` (POST)・`/api/notify/test-distribute` (POST) (配信。viewer の Worker
   (ippoan/nuxt-notify) の `/api/notify/register-view` へ view を登録し、`NOTIFY_FRONTEND_URL` の URL を載せて送る)
 
-宛先の保存 (POST / PUT / bulk) は、メールアドレスが新しく入った・変わったとき、Cloudflare Email Routing の送り先 (destination address) を
-作る (`crates/notify/src/email_routing.rs` の `EmailRoutingApi`、worker の実装は `src/email_routing.rs`)。送れるのは確認済みの送り先だけ
-(後続の alc-measurements の `send_email`)。DB の lock の外で呼ぶ best-effort。**宛先を消しても・変えても送り先は消さない**
-(アカウント全体で共有で、他の tenant も使うため)。token は Secrets Store の `CF_EMAIL_ROUTING_TOKEN`、account ID は `[vars]` の `CF_ACCOUNT_ID` (他の Worker と同じく平文)。
+メールの送り先の確認は不要 (送信は Cloudflare Email Sending。ippoan.org を Onboard 済みで、確認していない宛先にも届く)。宛先の保存で Cloudflare に何も登録しない。
 
 LINE WORKS の API はこの worker では叩かず、ippoan/alc-lineworks-worker を Service Binding `ALC_LINEWORKS` で呼ぶ
 (`X-Tenant-ID` 付き。`crates/notify/src/lineworks.rs` の `LineworksApi`、worker の実装は `src/lineworks.rs`)。
@@ -96,8 +88,8 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
 ## 規範
 - 公開範囲を弱めない: 本番・staging とも Service Binding だけ (どの env も `workers_dev`/`preview_urls` = false、route 無し)。
   Hyperdrive (`NOTIFY_HYPERDRIVE`) は本番だけ、staging は VPC (`NOTIFY_DB_VPC`)。`SSO_ENCRYPTION_KEY` (Secrets Store) と
-  `ALC_LINEWORKS` (Service Binding)・`INTERNAL_SHARED_SECRET` (Secrets Store。viewer 登録のヘッダ)・`CF_EMAIL_ROUTING_TOKEN` (Secrets Store。Email Routing の送り先)・`[vars]`
-  `NOTIFY_FRONTEND_URL`・`CF_ACCOUNT_ID` は両方の env に書く。queue (`NOTIFY_DOCS_QUEUE`)・`ALC_REDACT` (auth-worker の `AlcRedactEntrypoint`)・
+  `ALC_LINEWORKS` (Service Binding)・`INTERNAL_SHARED_SECRET` (Secrets Store。viewer 登録のヘッダ)・`[vars]`
+  `NOTIFY_FRONTEND_URL` は両方の env に書く。queue (`NOTIFY_DOCS_QUEUE`)・`ALC_REDACT` (auth-worker の `AlcRedactEntrypoint`)・
   `NOTIFY_REALTIME_BUS`・`NOTIFY_REDACT_BROADCAST_SECRET` も両方の env に書き、env (staging) は本番の queue・service・secret を指さない (scripts/check-exposure.sh が検査)。R2 (`NOTIFY_R2`) も両方に書き、env (staging) は本番の bucket を指さない (scripts/check-exposure.sh が検査) (binding も vars も env に継承されない)。`wrangler.toml` の表の順を変えない
   (新しい表は placement より後。`[env.staging]` と `[env.staging.observability]` の間に挟まない)。
 - **ログ・エラー応答は固定の語だけ。** `{e}`・DB の message・識別子 (tenant_id・行 id)・入力の値を出さない。
@@ -105,11 +97,10 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。SQL は `crates/notify/src/pg.rs` の 1 か所。
   名前付き prepared statement 禁止。Row を transaction の外へ持ち出さない (owned な型に `TxOutput`)。
   tenant_id の列が在る表は WHERE にも tenant_id を書く。
-- rust に無い検査 (role など) を足さない。rust と違う振る舞いにするときは理由を書く (いまは 7 つ: (1) members の POST と bulk のグループ追加は、宛先が同じ tenant に無ければ何も足さない。POST は 404。RLS の WITH CHECK が group の tenant しか見ないため。(2) LINE WORKS の口の失敗の本文は lineworks-worker の status と語 (`error`・`missing_scope` の `scope`・語の形の `message`) だけを写し、自由文 (rust の 502 の `message`) は載せない。tenant に bot が無いときの語は lineworks-worker の `bot_config_not_found` (rust は `no_lineworks_config`。画面は status しか見ない)。ログに上流の文を出さないため。(3) 宛先の保存で Cloudflare の送り先を作るのは `X-User-Role` が `admin` のときだけ (それ以外は宛先は保存するが送り先は作らない)。任意のアドレスに Cloudflare の確認メールが飛ぶため。`email-status` は読むだけなので role を見ない。(4) 確認メールの再送は、未確認の送り先に限り消して作り直す (Cloudflare に再送の API が無いため。確認済みは消さない。「宛先を消しても・変えても送り先は消さない」の、未確認に限った例外。ユーザー決定 2026-10-19)；(5) 宛先の POST / PUT は provider ごとの必須を検査して 400 (`line` は line_user_id・`lineworks` は lineworks_user_id・`email` は email。空白だけも空。PUT は既存の行と入力を合成して検査する。理由: 画面を経由しない呼び出しでも DB の CHECK `at_least_one_messaging_id` 違反の 500 にしないため。bulk は LINE WORKS の一括登録なので変えない)。加えて provider `email` の宛先は文書配信の対象外 (全員・グループ・指定のどれでも delivery 行も送信も作らない。LINE / LINE WORKS の ID を持たないため。`send_to_recipient` の `UnknownProvider` はそのまま)；(6) 宛先と社員の結び付け (PUT の `employee_id`・社員の一覧・氏名での自動結合) は admin だけ (403 `forbidden`)。誰の測定結果が誰に届くかを決めるため。社員の存在は tenant で確かめる (FK は RLS を通らず別 tenant の id も通るため)；(7) 文書の preview・download の `Content-Disposition` は ASCII だけで組み (`filename*` に UTF-8 の percent-encoding。rust は生の UTF-8。Workers がヘッダの非 ASCII をファイル名入りの警告でログに出すため。ippoan/alc-carins-worker と同じ)、`X-Content-Type-Options: nosniff` を付け、preview を inline で返すのは pdf と画像 (png・jpeg・gif・webp) だけ (svg・txt は `application/octet-stream` の添付。rust は inline。同じ origin で script が動かないよう nuxt-notify の `isSafeInline` と同じ範囲に絞る))。
-- `coverage_100.toml` の登録を外さない。CI の本数 (recipients_db 29・lineworks_db 7・distribute_db 10・inbound_db 11・documents_db 9・background_db 12・intake_db 7。
+- rust に無い検査 (role など) を足さない。rust と違う振る舞いにするときは理由を書く (いまは 5 つ: (1) members の POST と bulk のグループ追加は、宛先が同じ tenant に無ければ何も足さない。POST は 404。RLS の WITH CHECK が group の tenant しか見ないため。(2) LINE WORKS の口の失敗の本文は lineworks-worker の status と語 (`error`・`missing_scope` の `scope`・語の形の `message`) だけを写し、自由文 (rust の 502 の `message`) は載せない。tenant に bot が無いときの語は lineworks-worker の `bot_config_not_found` (rust は `no_lineworks_config`。画面は status しか見ない)。ログに上流の文を出さないため。(3)・(4) は欠番 (Cloudflare Email Routing の送り先の登録と確認メールの再送。Email Sending にして撤去)；(5) 宛先の POST / PUT は provider ごとの必須を検査して 400 (`line` は line_user_id・`lineworks` は lineworks_user_id・`email` は email。空白だけも空。PUT は既存の行と入力を合成して検査する。理由: 画面を経由しない呼び出しでも DB の CHECK `at_least_one_messaging_id` 違反の 500 にしないため。bulk は LINE WORKS の一括登録なので変えない)。加えて provider `email` の宛先は文書配信の対象外 (全員・グループ・指定のどれでも delivery 行も送信も作らない。LINE / LINE WORKS の ID を持たないため。`send_to_recipient` の `UnknownProvider` はそのまま)；(6) 宛先と社員の結び付け (PUT の `employee_id`・社員の一覧・氏名での自動結合) は admin だけ (403 `forbidden`)。誰の測定結果が誰に届くかを決めるため。社員の存在は tenant で確かめる (FK は RLS を通らず別 tenant の id も通るため)；(7) 文書の preview・download の `Content-Disposition` は ASCII だけで組み (`filename*` に UTF-8 の percent-encoding。rust は生の UTF-8。Workers がヘッダの非 ASCII をファイル名入りの警告でログに出すため。ippoan/alc-carins-worker と同じ)、`X-Content-Type-Options: nosniff` を付け、preview を inline で返すのは pdf と画像 (png・jpeg・gif・webp) だけ (svg・txt は `application/octet-stream` の添付。rust は inline。同じ origin で script が動かないよう nuxt-notify の `isSafeInline` と同じ範囲に絞る))。
+- `coverage_100.toml` の登録を外さない。CI の本数 (recipients_db 16・lineworks_db 7・distribute_db 10・inbound_db 11・documents_db 9・background_db 12・intake_db 7。
   `.github/workflows/ci.yml` の gate) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
   例外: 利用者に配る公開の viewer URL `NOTIFY_FRONTEND_URL` は wrangler.toml の `[vars]` に平文で置く
-  (rust-alc-api の Cloud Run・ippoan/nuxt-notify と同じ値)。Cloudflare の account ID `CF_ACCOUNT_ID` も `[vars]` に平文で置く
-  (auth-worker・nuxt-notify などの Worker と同じ扱い。ユーザー決定 2026-10-19、Refs ippoan/alc-app#436)。
+  (rust-alc-api の Cloud Run・ippoan/nuxt-notify と同じ値)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-core-wasm・alc-worker-db・alc-worker-crypto を同じ rev で)。
