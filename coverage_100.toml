@@ -57,10 +57,6 @@ path = "crates/notify/src/viewer_register.rs"
 [[files]]
 path = "crates/notify/src/http.rs"
 
-# Cloudflare Email Routing の送り先 (宛先のメールアドレスの登録と確認の状態。API はモック)
-[[files]]
-path = "crates/notify/src/email_routing.rs"
-
 # LINE の webhook の受け口 (署名の照合・follow で宛先を作る。tests/inbound_db.rs が実 DB で通す。LINE はモック)
 [[files]]
 path = "crates/notify/src/line_webhook.rs"
