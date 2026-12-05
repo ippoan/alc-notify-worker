@@ -153,7 +153,7 @@ async fn lineworks_recipients_are_hidden_unless_member() {
         "POST",
         "/api/notify/recipients",
         Some(t),
-        Some(json!({"name": "LW", "provider": "lineworks", "lineworks_user_id": "lw-2", "email": "lw@corp"})),
+        Some(json!({"name": "LW", "provider": "lineworks", "lineworks_user_id": "lw-2", "email": "lw@corp.example"})),
     )
     .await;
     assert_eq!(lw.status, 201);
@@ -161,7 +161,7 @@ async fn lineworks_recipients_are_hidden_unless_member() {
     assert_eq!(listing(&app, t).await["recipients"], json!([]));
 
     // 同じメールで追加しても LINE WORKS の宛先は使わず、メールの宛先を新しく作る
-    let created = post(&app, t, "メール", "lw@corp").await;
+    let created = post(&app, t, "メール", "lw@corp.example").await;
     assert_eq!(created.status, 201);
     assert_ne!(created.json()["id"], json!(lw_id));
 
