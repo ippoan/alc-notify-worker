@@ -35,14 +35,17 @@ pub const ALERT_MAIL_ONE_PATH: &str = "/api/notify/alert-mail/{recipient_id}";
 pub const ALERT_GROUP: &str = "アルコール検知";
 
 pub mod sql {
-    /// メールのある宛先と、グループ `$2` のメンバーか。`$3` が NULL なら全員、UUID ならその 1 人
-    pub const LIST: &str = "SELECT r.id, r.name, r.email, r.enabled, \
+    /// メールの宛先 (provider `email`) と、グループ `$2` のメンバーか。`$3` が NULL なら全員、UUID ならその 1 人。
+    /// LINE WORKS・LINE の宛先は出さない (email の欄に LINE WORKS の ID が入っていて、メールとして届かない)。
+    /// ただし既にメンバーの宛先は provider を問わず出す (画面から外せるように)
+    pub const LIST: &str = "SELECT * FROM (SELECT r.id, r.name, r.email, r.enabled, \
          EXISTS (SELECT 1 FROM notify_recipient_groups m JOIN notify_groups g ON g.id = m.group_id \
-                 WHERE m.recipient_id = r.id AND g.tenant_id = $1 AND g.name = $2) AS member \
+                 WHERE m.recipient_id = r.id AND g.tenant_id = $1 AND g.name = $2) AS member, r.provider \
          FROM notify_recipients r \
          WHERE r.tenant_id = $1 AND r.email IS NOT NULL AND btrim(r.email) <> '' \
-           AND ($3::uuid IS NULL OR r.id = $3) \
-         ORDER BY r.name, r.id";
+           AND ($3::uuid IS NULL OR r.id = $3)) x \
+         WHERE x.provider = 'email' OR x.member \
+         ORDER BY x.name, x.id";
 
     pub const GROUP_EXISTS: &str =
         "SELECT EXISTS (SELECT 1 FROM notify_groups WHERE tenant_id = $1 AND name = $2)";
@@ -53,9 +56,10 @@ pub mod sql {
          ON CONFLICT (tenant_id, name) DO NOTHING RETURNING id) \
          SELECT id FROM ins UNION ALL SELECT id FROM notify_groups WHERE tenant_id = $1 AND name = $2 LIMIT 1";
 
-    /// 同じメール (大文字小文字・前後の空白を無視) の宛先で一番古いもの
+    /// 同じメール (大文字小文字・前後の空白を無視) のメールの宛先 (provider `email`) で一番古いもの
     pub const FIND_BY_EMAIL: &str = "SELECT id FROM notify_recipients \
-         WHERE tenant_id = $1 AND lower(btrim(email)) = lower(btrim($2)) ORDER BY created_at, id LIMIT 1";
+         WHERE tenant_id = $1 AND provider = 'email' AND lower(btrim(email)) = lower(btrim($2)) \
+         ORDER BY created_at, id LIMIT 1";
 
     pub const INSERT_RECIPIENT: &str =
         "INSERT INTO notify_recipients (tenant_id, name, provider, email) \

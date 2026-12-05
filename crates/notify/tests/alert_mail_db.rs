@@ -143,6 +143,49 @@ async fn create_lists_and_toggles_membership() {
 }
 
 #[tokio::test]
+async fn lineworks_recipients_are_hidden_unless_member() {
+    let app = app().await;
+    let t = tenant().await;
+
+    // LINE WORKS の宛先は email の欄に LINE WORKS の ID が入っていても一覧に出ない
+    let lw = call(
+        &app,
+        "POST",
+        "/api/notify/recipients",
+        Some(t),
+        Some(json!({"name": "LW", "provider": "lineworks", "lineworks_user_id": "lw-2", "email": "lw@corp.example"})),
+    )
+    .await;
+    assert_eq!(lw.status, 201);
+    let lw_id = lw.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(listing(&app, t).await["recipients"], json!([]));
+
+    // 同じメールで追加しても LINE WORKS の宛先は使わず、メールの宛先を新しく作る
+    let created = post(&app, t, "メール", "lw@corp.example").await;
+    assert_eq!(created.status, 201);
+    assert_ne!(created.json()["id"], json!(lw_id));
+
+    // メンバーになっている LINE WORKS の宛先は出す (外せるように)
+    assert_eq!(put_member(&app, t, &lw_id, true).await, 204);
+    let listed = listing(&app, t).await;
+    let ids: Vec<&str> = listed["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&lw_id.as_str()));
+    assert_eq!(put_member(&app, t, &lw_id, false).await, 204);
+    assert_eq!(
+        listing(&app, t).await["recipients"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn put_member_true_creates_group() {
     let app = app().await;
     let t = tenant().await;
