@@ -21,6 +21,10 @@ path = "crates/notify/src/pg.rs"
 [[files]]
 path = "crates/notify/src/recipients.rs"
 
+# アルコール検知メールの宛先の狭い口 (tests/alert_mail_db.rs)
+[[files]]
+path = "crates/notify/src/alert_mail.rs"
+
 # グループの口 (CRUD とメンバー)
 [[files]]
 path = "crates/notify/src/groups.rs"
