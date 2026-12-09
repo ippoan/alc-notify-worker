@@ -40,12 +40,17 @@ async fn put_member(app: &App, t: Uuid, id: &str, member: bool) -> u16 {
 
 /// グループ「アルコール検知」の行数 (別の口で数える)
 async fn groups_named(app: &App, t: Uuid) -> usize {
+    groups_named_as(app, t, GROUP).await
+}
+
+/// 名前 `name` のグループの行数 (別の口で数える)
+async fn groups_named_as(app: &App, t: Uuid, name: &str) -> usize {
     let got = call(app, "GET", "/api/notify/groups", Some(t), None).await;
     got.json()
         .as_array()
         .unwrap()
         .iter()
-        .filter(|g| g["name"] == GROUP)
+        .filter(|g| g["name"] == name)
         .count()
 }
 
@@ -332,4 +337,121 @@ async fn dev_query_edits_a_separate_dev_group() {
     );
     let dev_list = call(&app, "GET", &dev_path, Some(t), None).await.json();
     assert_eq!(dev_list["recipients"][0]["member"], json!(false));
+}
+
+#[tokio::test]
+async fn tenko_book_query_edits_the_tenko_book_group() {
+    let app = app().await;
+    let t = tenant().await;
+    let tb_path = format!("{PATH}?group=tenko-book");
+
+    // ?group=tenko-book で足すとグループ「点呼簿」にだけ入る
+    let created = call(
+        &app,
+        "POST",
+        &tb_path,
+        Some(t),
+        Some(json!({"name": "点呼", "email": "tenko@example.com"})),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    assert_eq!(created.json()["member"], json!(true));
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(groups_named_as(&app, t, "点呼簿").await, 1);
+    assert_eq!(groups_named(&app, t).await, 0);
+
+    let tb_list = call(&app, "GET", &tb_path, Some(t), None).await.json();
+    assert_eq!(tb_list["group_exists"], json!(true));
+    assert_eq!(tb_list["recipients"][0]["member"], json!(true));
+
+    // 何も付けなければ今どおり「アルコール検知」(作られておらず、メンバーでない)
+    let prod = listing(&app, t).await;
+    assert_eq!(prod["group_exists"], json!(false));
+    assert_eq!(prod["recipients"][0]["id"], json!(id));
+    assert_eq!(prod["recipients"][0]["member"], json!(false));
+
+    // group は dev より優先 (dev=1 を足しても「点呼簿」)
+    let both = call(
+        &app,
+        "GET",
+        &format!("{PATH}?group=tenko-book&dev=1"),
+        Some(t),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(both, tb_list);
+
+    // 「アルコール検知」に入れても点呼簿はそのまま。点呼簿から外しても「アルコール検知」は残る
+    assert_eq!(put_member(&app, t, &id, true).await, 204);
+    let tb_put = call(
+        &app,
+        "PUT",
+        &format!("{PATH}/{id}?group=tenko-book"),
+        Some(t),
+        Some(json!({"member": false})),
+    )
+    .await;
+    assert_eq!(tb_put.status, 204);
+    assert_eq!(
+        listing(&app, t).await["recipients"][0]["member"],
+        json!(true)
+    );
+    let tb_list = call(&app, "GET", &tb_path, Some(t), None).await.json();
+    assert_eq!(tb_list["recipients"][0]["member"], json!(false));
+    // 入れ直す
+    let tb_put = call(
+        &app,
+        "PUT",
+        &format!("{PATH}/{id}?group=tenko-book"),
+        Some(t),
+        Some(json!({"member": true})),
+    )
+    .await;
+    assert_eq!(tb_put.status, 204);
+    let tb_list = call(&app, "GET", &tb_path, Some(t), None).await.json();
+    assert_eq!(tb_list["recipients"][0]["member"], json!(true));
+    assert_eq!(groups_named_as(&app, t, "点呼簿").await, 1);
+}
+
+#[tokio::test]
+async fn unknown_group_is_400_and_writes_nothing() {
+    let app = app().await;
+    let t = tenant().await;
+    let r = post(&app, t, "既存", "known@example.com").await;
+    assert_eq!(r.status, 201);
+    let id = r.json()["id"].as_str().unwrap().to_owned();
+
+    // グループ名そのもの・空・知らない値はどの口も 400 (グループ名を自由に指定させない)
+    for bad in ["", "%E7%82%B9%E5%91%BC%E7%B0%BF", "other", "Tenko-Book"] {
+        let cases: Vec<(&str, String, Option<Value>)> = vec![
+            ("GET", format!("{PATH}?group={bad}"), None),
+            (
+                "POST",
+                format!("{PATH}?group={bad}"),
+                Some(json!({"name": "x", "email": "x@example.com"})),
+            ),
+            (
+                "PUT",
+                format!("{PATH}/{id}?group={bad}"),
+                Some(json!({"member": true})),
+            ),
+        ];
+        for (method, path, body) in cases {
+            let got = call(&app, method, &path, Some(t), body).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (400, json!({"error": "invalid_group"})),
+                "{method} {path}"
+            );
+        }
+    }
+    // 何も作られていない (宛先は 1 人のまま・「アルコール検知」以外のグループは無い)
+    let l = listing(&app, t).await;
+    assert_eq!(l["recipients"].as_array().unwrap().len(), 1);
+    let groups = call(&app, "GET", "/api/notify/groups", Some(t), None)
+        .await
+        .json();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["name"], json!(GROUP));
 }

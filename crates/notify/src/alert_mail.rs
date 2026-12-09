@@ -12,6 +12,8 @@
 //! 宛先・グループ全体の口 (`/api/notify/recipients`・`/api/notify/groups`) と違い、扱うのはこのグループとメールの宛先だけなので、
 //! auth-worker は運行管理者席の鍵にもこの口だけを開けられる。この Worker は role を見ない (crate の方針)。
 //! 3 つの口とも `?dev=1` のときは開発用のグループ [`ALERT_GROUP_DEV`] を読み書きする (開発用の端末の検知の宛先。本番のグループとは独立)。
+//! `?group=tenko-book` のときは点呼簿の毎朝のメールの宛先のグループ [`TENKO_BOOK_GROUP`] を読み書きする (ohishi-exp/nuxt-tenko-book#1。
+//! `dev` より優先)。`group` は決まった値だけで、それ以外 (空を含む) は 400 `invalid_group` (グループ名を自由に指定させない)。
 //! メールの宛先の確認は要らない (送信は Cloudflare Email Sending)。ログは固定の語だけ (メール・名前・tenant_id を出さない)。
 
 use alc_core_wasm::TenantId;
@@ -39,21 +41,30 @@ pub const ALERT_GROUP: &str = "アルコール検知";
 /// 3 つの口とも `?dev=1` のときはこちらを読み書きする
 pub const ALERT_GROUP_DEV: &str = "アルコール検知 (開発用)";
 
-/// 3 つの口の query。`dev=1` のときだけ開発用のグループ
+/// 点呼簿の毎朝のメールの宛先のグループ (rust-tenko-book-worker の送信側と同じ名前)。3 つの口とも `?group=tenko-book` のときはこちら
+pub const TENKO_BOOK_GROUP: &str = "点呼簿";
+
+/// 3 つの口の query。`group=tenko-book` なら点呼簿のグループ (`dev` より優先)、`dev=1` なら開発用のグループ
 #[derive(Debug, Default, Deserialize)]
 pub struct GroupQuery {
     pub dev: Option<String>,
+    pub group: Option<String>,
 }
 
 impl GroupQuery {
-    /// 読み書きするグループの名前
-    pub fn group(&self) -> &'static str {
-        if self.dev.as_deref() == Some("1") {
-            ALERT_GROUP_DEV
-        } else {
-            ALERT_GROUP
+    /// 読み書きするグループの名前。知らない `group` は 400 の固定の語
+    pub fn group(&self) -> Result<&'static str, &'static str> {
+        match self.group.as_deref() {
+            Some("tenko-book") => Ok(TENKO_BOOK_GROUP),
+            Some(_) => Err("invalid_group"),
+            None if self.dev.as_deref() == Some("1") => Ok(ALERT_GROUP_DEV),
+            None => Ok(ALERT_GROUP),
         }
     }
+}
+
+fn bad_request(word: &'static str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": word }))).into_response()
 }
 
 pub mod sql {
@@ -342,11 +353,12 @@ async fn list(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
     Query(q): Query<GroupQuery>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, Response> {
+    let group = q.group().map_err(bad_request)?;
     let mut pg = state.pg.lock().await;
-    let l = load(&mut pg, tenant.0, q.group())
+    let l = load(&mut pg, tenant.0, group)
         .await
-        .map_err(|e| state.db_fail("alert mail list", &e))?;
+        .map_err(|e| state.db_fail("alert mail list", &e).into_response())?;
     Ok(Json(
         json!({ "group_exists": l.group_exists, "recipients": l.recipients }),
     ))
@@ -358,10 +370,10 @@ async fn create(
     Query(q): Query<GroupQuery>,
     Json(input): Json<CreateInput>,
 ) -> Result<(StatusCode, Json<AlertRecipient>), Response> {
-    let (name, email) = validate(&input)
-        .map_err(|w| (StatusCode::BAD_REQUEST, Json(json!({ "error": w }))).into_response())?;
+    let group = q.group().map_err(bad_request)?;
+    let (name, email) = validate(&input).map_err(bad_request)?;
     let mut pg = state.pg.lock().await;
-    let Saved(created, r) = save(&mut pg, tenant.0, q.group(), name, email)
+    let Saved(created, r) = save(&mut pg, tenant.0, group, name, email)
         .await
         .map_err(|e| state.db_fail("alert mail create", &e).into_response())?;
     let status = if created {
@@ -378,13 +390,16 @@ async fn set_member(
     Path(id): Path<Uuid>,
     Query(q): Query<GroupQuery>,
     Json(input): Json<MemberInput>,
-) -> StatusCode {
+) -> Result<StatusCode, Response> {
+    let group = q.group().map_err(bad_request)?;
     let mut pg = state.pg.lock().await;
-    match member(&mut pg, tenant.0, q.group(), id, input.member).await {
-        Ok(Put::Done) => StatusCode::NO_CONTENT,
-        Ok(Put::NotFound) => StatusCode::NOT_FOUND,
-        Err(e) => state.db_fail("alert mail member", &e),
-    }
+    Ok(
+        match member(&mut pg, tenant.0, group, id, input.member).await {
+            Ok(Put::Done) => StatusCode::NO_CONTENT,
+            Ok(Put::NotFound) => StatusCode::NOT_FOUND,
+            Err(e) => state.db_fail("alert mail member", &e),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -392,13 +407,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dev_query_selects_the_dev_group() {
-        let q = |dev: Option<&str>| GroupQuery {
+    fn query_selects_the_group() {
+        let q = |dev: Option<&str>, group: Option<&str>| GroupQuery {
             dev: dev.map(str::to_owned),
+            group: group.map(str::to_owned),
         };
-        assert_eq!(q(Some("1")).group(), "アルコール検知 (開発用)");
+        assert_eq!(q(Some("1"), None).group(), Ok("アルコール検知 (開発用)"));
         for other in [None, Some("0"), Some("true"), Some("")] {
-            assert_eq!(q(other).group(), "アルコール検知", "{other:?}");
+            assert_eq!(q(other, None).group(), Ok("アルコール検知"), "{other:?}");
+        }
+        // group=tenko-book は dev より優先
+        for dev in [None, Some("1")] {
+            assert_eq!(q(dev, Some("tenko-book")).group(), Ok("点呼簿"), "{dev:?}");
+        }
+        // 決まった値だけ。グループ名そのもの・空・大文字違いは 400
+        for bad in ["", "点呼簿", "アルコール検知", "Tenko-Book", "tenko-book "] {
+            assert_eq!(q(None, Some(bad)).group(), Err("invalid_group"), "{bad:?}");
         }
     }
 
