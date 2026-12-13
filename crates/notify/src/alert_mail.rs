@@ -428,11 +428,8 @@ mod tests {
         }
         // group=tenko-anomaly も dev より優先
         for dev in [None, Some("1"), Some("0")] {
-            assert_eq!(
-                q(dev, Some("tenko-anomaly")).group(),
-                Ok("点呼の異常"),
-                "{dev:?}"
-            );
+            let g = q(dev, Some("tenko-anomaly")).group();
+            assert_eq!(g, Ok("点呼の異常"), "{dev:?}");
         }
         // 決まった値だけ。グループ名そのもの・空・大文字違いは 400
         for bad in [
