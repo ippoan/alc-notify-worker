@@ -14,7 +14,8 @@
 //! 3 つの口とも `?dev=1` のときは開発用のグループ [`ALERT_GROUP_DEV`] を読み書きする (開発用の端末の検知の宛先。本番のグループとは独立)。
 //! `?group=tenko-book` のときは点呼簿の毎朝のメールの宛先のグループ [`TENKO_BOOK_GROUP`] を読み書きする (ohishi-exp/nuxt-tenko-book#1。
 //! `dev` より優先)。`?group=tenko-anomaly` のときは点呼の異常 (予定超過など) のメールの宛先のグループ [`TENKO_ANOMALY_GROUP`] を読み書きする
-//! (ippoan/alc-app#984。`dev` より優先)。`group` は決まった値だけで、それ以外 (空を含む) は 400 `invalid_group` (グループ名を自由に指定させない)。
+//! (ippoan/alc-app#984。`dev` より優先)。`?group=tenko-notice` のときは IT点呼の着信と毎朝の判定待ちのまとめのメールの宛先のグループ
+//! [`TENKO_NOTICE_GROUP`] を読み書きする (yhonda-ohishi-alc/alc-app#676。`dev` より優先)。`group` は決まった値だけで、それ以外 (空を含む) は 400 `invalid_group` (グループ名を自由に指定させない)。
 //! メールの宛先の確認は要らない (送信は Cloudflare Email Sending)。ログは固定の語だけ (メール・名前・tenant_id を出さない)。
 
 use alc_core_wasm::TenantId;
@@ -49,7 +50,11 @@ pub const TENKO_BOOK_GROUP: &str = "点呼簿";
 /// 3 つの口とも `?group=tenko-anomaly` のときはこちら
 pub const TENKO_ANOMALY_GROUP: &str = "点呼の異常";
 
-/// 3 つの口の query。`group=tenko-book` なら点呼簿・`group=tenko-anomaly` なら点呼の異常のグループ (`dev` より優先)、`dev=1` なら開発用のグループ
+/// 点呼通知のメールの宛先のグループ (alc-tenko-worker の `mail::NOTICE_GROUP` と同じ名前。IT点呼の着信と毎朝の判定待ちのまとめ)。
+/// 3 つの口とも `?group=tenko-notice` のときはこちら
+pub const TENKO_NOTICE_GROUP: &str = "点呼通知";
+
+/// 3 つの口の query。`group=tenko-book` なら点呼簿・`group=tenko-anomaly` なら点呼の異常・`group=tenko-notice` なら点呼通知のグループ (`dev` より優先)、`dev=1` なら開発用のグループ
 #[derive(Debug, Default, Deserialize)]
 pub struct GroupQuery {
     pub dev: Option<String>,
@@ -62,6 +67,7 @@ impl GroupQuery {
         match self.group.as_deref() {
             Some("tenko-book") => Ok(TENKO_BOOK_GROUP),
             Some("tenko-anomaly") => Ok(TENKO_ANOMALY_GROUP),
+            Some("tenko-notice") => Ok(TENKO_NOTICE_GROUP),
             Some(_) => Err("invalid_group"),
             None if self.dev.as_deref() == Some("1") => Ok(ALERT_GROUP_DEV),
             None => Ok(ALERT_GROUP),
@@ -431,6 +437,11 @@ mod tests {
             let g = q(dev, Some("tenko-anomaly")).group();
             assert_eq!(g, Ok("点呼の異常"), "{dev:?}");
         }
+        // group=tenko-notice も dev より優先
+        for dev in [None, Some("1"), Some("0")] {
+            let g = q(dev, Some("tenko-notice")).group();
+            assert_eq!(g, Ok("点呼通知"), "{dev:?}");
+        }
         // 決まった値だけ。グループ名そのもの・空・大文字違いは 400
         for bad in [
             "",
@@ -441,6 +452,9 @@ mod tests {
             "点呼の異常",
             "Tenko-Anomaly",
             "tenko-anomaly ",
+            "点呼通知",
+            "Tenko-Notice",
+            "tenko-notice ",
         ] {
             assert_eq!(q(None, Some(bad)).group(), Err("invalid_group"), "{bad:?}");
         }

@@ -491,6 +491,87 @@ async fn tenko_anomaly_query_edits_the_tenko_anomaly_group() {
 }
 
 #[tokio::test]
+async fn tenko_notice_query_edits_the_tenko_notice_group() {
+    let app = app().await;
+    let t = tenant().await;
+    let tn_path = format!("{PATH}?group=tenko-notice");
+
+    // グループ未作成なら group_exists は false
+    let empty = call(&app, "GET", &tn_path, Some(t), None).await.json();
+    assert_eq!(empty["group_exists"], json!(false));
+
+    // ?group=tenko-notice で足すとグループ「点呼通知」にだけ入る
+    let created = call(
+        &app,
+        "POST",
+        &tn_path,
+        Some(t),
+        Some(json!({"name": "通知", "email": "notice@example.com"})),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    assert_eq!(created.json()["member"], json!(true));
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(groups_named_as(&app, t, "点呼通知").await, 1);
+    assert_eq!(groups_named(&app, t).await, 0);
+    assert_eq!(groups_named_as(&app, t, "点呼簿").await, 0);
+    assert_eq!(groups_named_as(&app, t, "点呼の異常").await, 0);
+
+    let tn_list = call(&app, "GET", &tn_path, Some(t), None).await.json();
+    assert_eq!(tn_list["group_exists"], json!(true));
+    assert_eq!(tn_list["recipients"][0]["member"], json!(true));
+
+    // 何も付けなければ今どおり「アルコール検知」(作られておらず、メンバーでない)
+    let prod = listing(&app, t).await;
+    assert_eq!(prod["group_exists"], json!(false));
+    assert_eq!(prod["recipients"][0]["id"], json!(id));
+    assert_eq!(prod["recipients"][0]["member"], json!(false));
+
+    // group は dev より優先 (dev=1 を足しても「点呼通知」)
+    let both = call(
+        &app,
+        "GET",
+        &format!("{PATH}?group=tenko-notice&dev=1"),
+        Some(t),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(both, tn_list);
+
+    // 「アルコール検知」に入れても点呼通知はそのまま。点呼通知から外しても「アルコール検知」は残る
+    assert_eq!(put_member(&app, t, &id, true).await, 204);
+    let tn_put = call(
+        &app,
+        "PUT",
+        &format!("{PATH}/{id}?group=tenko-notice"),
+        Some(t),
+        Some(json!({"member": false})),
+    )
+    .await;
+    assert_eq!(tn_put.status, 204);
+    assert_eq!(
+        listing(&app, t).await["recipients"][0]["member"],
+        json!(true)
+    );
+    let tn_list = call(&app, "GET", &tn_path, Some(t), None).await.json();
+    assert_eq!(tn_list["recipients"][0]["member"], json!(false));
+    // 入れ直す
+    let tn_put = call(
+        &app,
+        "PUT",
+        &format!("{PATH}/{id}?group=tenko-notice"),
+        Some(t),
+        Some(json!({"member": true})),
+    )
+    .await;
+    assert_eq!(tn_put.status, 204);
+    let tn_list = call(&app, "GET", &tn_path, Some(t), None).await.json();
+    assert_eq!(tn_list["recipients"][0]["member"], json!(true));
+    assert_eq!(groups_named_as(&app, t, "点呼通知").await, 1);
+}
+
+#[tokio::test]
 async fn unknown_group_is_400_and_writes_nothing() {
     let app = app().await;
     let t = tenant().await;
