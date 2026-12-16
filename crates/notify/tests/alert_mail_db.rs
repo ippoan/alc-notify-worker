@@ -500,7 +500,7 @@ async fn tenko_notice_query_edits_the_tenko_notice_group() {
     let empty = call(&app, "GET", &tn_path, Some(t), None).await.json();
     assert_eq!(empty["group_exists"], json!(false));
 
-    // ?group=tenko-notice で足すとグループ「点呼通知」にだけ入る
+    // ?group=tenko-notice で足すとグループ「IT点呼通知」(旧「点呼通知」) にだけ入る
     let created = call(
         &app,
         "POST",
@@ -512,10 +512,12 @@ async fn tenko_notice_query_edits_the_tenko_notice_group() {
     assert_eq!(created.status, 201);
     assert_eq!(created.json()["member"], json!(true));
     let id = created.json()["id"].as_str().unwrap().to_owned();
-    assert_eq!(groups_named_as(&app, t, "点呼通知").await, 1);
+    assert_eq!(groups_named_as(&app, t, "IT点呼通知").await, 1);
     assert_eq!(groups_named(&app, t).await, 0);
     assert_eq!(groups_named_as(&app, t, "点呼簿").await, 0);
     assert_eq!(groups_named_as(&app, t, "点呼の異常").await, 0);
+    // 旧名のグループは作らない
+    assert_eq!(groups_named_as(&app, t, "点呼通知").await, 0);
 
     let tn_list = call(&app, "GET", &tn_path, Some(t), None).await.json();
     assert_eq!(tn_list["group_exists"], json!(true));
@@ -527,7 +529,7 @@ async fn tenko_notice_query_edits_the_tenko_notice_group() {
     assert_eq!(prod["recipients"][0]["id"], json!(id));
     assert_eq!(prod["recipients"][0]["member"], json!(false));
 
-    // group は dev より優先 (dev=1 を足しても「点呼通知」)
+    // group は dev より優先 (dev=1 を足しても「IT点呼通知」)
     let both = call(
         &app,
         "GET",
@@ -568,7 +570,102 @@ async fn tenko_notice_query_edits_the_tenko_notice_group() {
     assert_eq!(tn_put.status, 204);
     let tn_list = call(&app, "GET", &tn_path, Some(t), None).await.json();
     assert_eq!(tn_list["recipients"][0]["member"], json!(true));
-    assert_eq!(groups_named_as(&app, t, "点呼通知").await, 1);
+    assert_eq!(groups_named_as(&app, t, "IT点呼通知").await, 1);
+}
+
+#[tokio::test]
+async fn tenko_normal_and_equipment_failure_queries_edit_their_groups() {
+    let app = app().await;
+    let t = tenant().await;
+    let r = post(&app, t, "共通", "shared@example.com").await;
+    assert_eq!(r.status, 201);
+    let id = r.json()["id"].as_str().unwrap().to_owned();
+
+    // 2 つのグループは別々。片方に入れても他方・ほかのグループは変わらない
+    let groups = [
+        ("tenko-normal", "通常点呼通知"),
+        ("equipment-failure", "機器故障"),
+    ];
+    for (i, (value, name)) in groups.iter().enumerate() {
+        let path = format!("{PATH}?group={value}");
+        let empty = call(&app, "GET", &path, Some(t), None).await.json();
+        assert_eq!(empty["group_exists"], json!(false), "{value}");
+        assert_eq!(empty["recipients"][0]["member"], json!(false), "{value}");
+
+        // PUT (member: true) がグループを作って入れる
+        let put = call(
+            &app,
+            "PUT",
+            &format!("{PATH}/{id}?group={value}"),
+            Some(t),
+            Some(json!({"member": true})),
+        )
+        .await;
+        assert_eq!(put.status, 204, "{value}");
+        assert_eq!(groups_named_as(&app, t, name).await, 1, "{value}");
+        let listed = call(&app, "GET", &path, Some(t), None).await.json();
+        assert_eq!(listed["group_exists"], json!(true), "{value}");
+        assert_eq!(listed["recipients"][0]["member"], json!(true), "{value}");
+
+        // group は dev より優先
+        let both = call(&app, "GET", &format!("{path}&dev=1"), Some(t), None)
+            .await
+            .json();
+        assert_eq!(both, listed, "{value}");
+
+        // POST で同じメールを足すと作らずに入れて 200 (宛先は 1 人のまま)
+        let again = call(
+            &app,
+            "POST",
+            &path,
+            Some(t),
+            Some(json!({"name": "共通", "email": "shared@example.com"})),
+        )
+        .await;
+        assert_eq!(again.status, 200, "{value}");
+        assert_eq!(again.json()["id"], json!(id), "{value}");
+
+        // まだ触っていない方のグループは無い
+        for (_, other) in &groups[i + 1..] {
+            assert_eq!(groups_named_as(&app, t, other).await, 0, "{value}");
+        }
+    }
+    // 他のグループは作られない (「アルコール検知」は最初の既定の POST が作った 1 つだけ)
+    assert_eq!(groups_named(&app, t).await, 1);
+    for other in ["点呼簿", "点呼の異常", "IT点呼通知", "点呼通知"] {
+        assert_eq!(groups_named_as(&app, t, other).await, 0, "{other}");
+    }
+
+    // 片方から外しても他方は残る
+    let out = call(
+        &app,
+        "PUT",
+        &format!("{PATH}/{id}?group=tenko-normal"),
+        Some(t),
+        Some(json!({"member": false})),
+    )
+    .await;
+    assert_eq!(out.status, 204);
+    let normal = call(
+        &app,
+        "GET",
+        &format!("{PATH}?group=tenko-normal"),
+        Some(t),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(normal["recipients"][0]["member"], json!(false));
+    let failure = call(
+        &app,
+        "GET",
+        &format!("{PATH}?group=equipment-failure"),
+        Some(t),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(failure["recipients"][0]["member"], json!(true));
 }
 
 #[tokio::test]
@@ -580,7 +677,14 @@ async fn unknown_group_is_400_and_writes_nothing() {
     let id = r.json()["id"].as_str().unwrap().to_owned();
 
     // グループ名そのもの・空・知らない値はどの口も 400 (グループ名を自由に指定させない)
-    for bad in ["", "%E7%82%B9%E5%91%BC%E7%B0%BF", "other", "Tenko-Book"] {
+    for bad in [
+        "",
+        "%E7%82%B9%E5%91%BC%E7%B0%BF",
+        "other",
+        "Tenko-Book",
+        "equipment_failure",
+        "Tenko-Normal",
+    ] {
         let cases: Vec<(&str, String, Option<Value>)> = vec![
             ("GET", format!("{PATH}?group={bad}"), None),
             (
