@@ -25,6 +25,10 @@ path = "crates/notify/src/recipients.rs"
 [[files]]
 path = "crates/notify/src/alert_mail.rs"
 
+# 名前の無い着信の LINE WORKS の知らせの宛先の狭い口 (tests/lineworks_notice_db.rs)
+[[files]]
+path = "crates/notify/src/lineworks_notice.rs"
+
 # グループの口 (CRUD とメンバー)
 [[files]]
 path = "crates/notify/src/groups.rs"

@@ -3,6 +3,7 @@
 //! - [`recipients`] — 宛先の CRUD と一括登録 (`/api/notify/recipients`)
 //! - [`groups`] — 宛先のグループの CRUD とメンバー (`/api/notify/groups`)
 //! - [`alert_mail`] — アルコール検知メールの宛先 (グループ「アルコール検知」とメールの宛先だけ) の狭い口 (`/api/notify/alert-mail`)
+//! - [`lineworks_notice`] — 名前の無い着信の LINE WORKS の知らせの宛先 (グループ「着信の名前なし」だけ) の狭い口 (`/api/notify/lineworks-notice`)
 //! - [`line_config`] — LINE の設定 (`/api/notify/line-config`。秘密値は暗号化して保存)
 //! - [`channels`] — LINE WORKS の Bot が招かれたトークルームの一覧・削除・試し送信 (`/api/notify/lineworks/channels`)
 //! - [`lineworks`] — LINE WORKS の組織のメンバーとログイン状況 (`/api/notify/lineworks/users`・`/login-activity`)。
@@ -44,6 +45,7 @@ pub mod line;
 pub mod line_config;
 pub mod line_webhook;
 pub mod lineworks;
+pub mod lineworks_notice;
 pub mod lineworks_webhook;
 pub mod pg;
 pub mod recipients;
@@ -101,6 +103,7 @@ pub fn router() -> Router<NotifyState> {
     Router::new()
         .merge(recipients::router())
         .merge(alert_mail::router())
+        .merge(lineworks_notice::router())
         .merge(groups::router())
         .merge(line_config::router())
         .merge(channels::router())
