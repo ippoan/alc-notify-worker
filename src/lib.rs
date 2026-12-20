@@ -43,9 +43,11 @@ use notify::lineworks::LineworksApi;
 use notify::store::SharedStore;
 use notify::{router, LogSink, NotifyState};
 use tower_service::Service;
+use wasm_bindgen::JsValue;
+use worker::js_sys::Reflect;
 use worker::{
     console_error, event, Context, Date, Env, HttpRequest, MessageBatch, MessageExt, Result,
-    WorkerVersionMetadata,
+    SecretStore, WorkerVersionMetadata,
 };
 
 use crate::bus::BusBinding;
@@ -90,7 +92,15 @@ fn now_secs() -> u64 {
 
 /// Secrets Store の値。取れなければ `None` (口が本文なしの 500 にする)
 async fn secret(env: &Env, binding: &str) -> Option<Arc<str>> {
-    let store = env.secret_store(binding).ok()?;
+    // `Env::secret_store` は binding の JS の型の名前が `Fetcher` でないと断る。Cloudflare が名前を変えたので、配信し直した版だけ
+    // 鍵を読めなくなる (ippoan/alc-lineworks-worker#14)。断られたら理由 (型の名前だけ) を残し、名前を見ずに使う
+    let store = match env.secret_store(binding) {
+        Ok(store) => store,
+        Err(e) => {
+            console_error!("notify: {binding} binding: {e}");
+            SecretStore::from(Reflect::get(env, &JsValue::from_str(binding)).ok()?)
+        }
+    };
     match store.get().await {
         Ok(Some(v)) => Some(Arc::from(v)),
         _ => {
