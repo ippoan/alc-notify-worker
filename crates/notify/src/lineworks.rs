@@ -148,9 +148,9 @@ impl NotifyState {
 
 /// lineworks-worker の users の 1 行 (rust の `LineworksMember`)
 #[derive(Debug, Deserialize)]
-struct LineworksMember {
-    user_id: String,
-    user_name: Option<String>,
+pub(crate) struct LineworksMember {
+    pub user_id: String,
+    pub user_name: Option<String>,
     email: Option<String>,
 }
 
@@ -163,19 +163,27 @@ pub struct DirectoryUser {
     pub already_registered: bool,
 }
 
-/// 組織のメンバー (tenant の既定の bot) に、自 tenant の宛先に在るかを足す。
+/// 組織のメンバー (tenant の既定の bot)
+pub(crate) async fn members(
+    state: &NotifyState,
+    tenant_id: Uuid,
+) -> Result<Vec<LineworksMember>, ApiError> {
+    let req = LwRequest {
+        post: false,
+        path: LW_USERS_PATH.to_owned(),
+        tenant_id,
+        body: None,
+    };
+    state.lineworks_json("list lineworks users", req).await
+}
+
+/// 組織のメンバー ([`members`]) に、自 tenant の宛先に在るかを足す。
 /// lineworks-worker を先に呼び、DB はその後 (Fetcher の待ちを transaction の中に挟まない)
 async fn list_users(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
 ) -> Result<Json<Vec<DirectoryUser>>, ApiError> {
-    let req = LwRequest {
-        post: false,
-        path: LW_USERS_PATH.to_owned(),
-        tenant_id: tenant.0,
-        body: None,
-    };
-    let members: Vec<LineworksMember> = state.lineworks_json("list lineworks users", req).await?;
+    let members = members(&state, tenant.0).await?;
     let existing = {
         let mut pg = state.pg.lock().await;
         pg::list_recipients(&mut pg, tenant.0).await.map_err(|e| {

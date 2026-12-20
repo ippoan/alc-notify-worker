@@ -89,7 +89,7 @@ impl GroupQuery {
     }
 }
 
-fn bad_request(word: &'static str) -> Response {
+pub(crate) fn bad_request(word: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": word }))).into_response()
 }
 
