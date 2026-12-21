@@ -246,3 +246,184 @@ async fn bad_input_and_db_failures() {
         assert!(!log.contains("secret") && !log.contains(&t.to_string()));
     }
 }
+
+const BUG_GROUP: &str = "不具合報告";
+
+/// 管理者 (`X-User-Role: admin`) か `role` の identity のヘッダー
+fn as_role(t: Uuid, role: &str) -> Vec<(&'static str, String)> {
+    let mut h = identity(t, Uuid::new_v4());
+    h.iter_mut().find(|(k, _)| *k == "X-User-Role").unwrap().1 = role.to_owned();
+    h
+}
+
+/// グループ `name` の数とメンバーの数
+async fn group_counts(t: Uuid, name: &str) -> (i64, i64) {
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT (SELECT count(*) FROM alc_api.notify_groups WHERE tenant_id = $1 AND name = $2), \
+             (SELECT count(*) FROM alc_api.notify_recipient_groups m JOIN alc_api.notify_groups g \
+              ON g.id = m.group_id WHERE g.tenant_id = $1 AND g.name = $2)",
+            &[&t, &name],
+        )
+        .await
+        .unwrap();
+    (row.get(0), row.get(1))
+}
+
+/// `group=bug-report` は「不具合報告」を読み書きし、「着信の名前なし」とは別。`group=phone-unnamed` は既定と同じ
+#[tokio::test]
+async fn bug_report_group_is_separate_for_admins() {
+    let app = app().await;
+    let t = tenant().await;
+    bot_config(t, "lineworks", true).await;
+    let admin_h = as_role(t, "admin");
+    let bug = format!("{PATH}?group=bug-report");
+
+    let got = call_with(&app, "GET", &bug, &admin_h, None).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({"bot": true, "recipients": []}))
+    );
+    assert_eq!(group_counts(t, BUG_GROUP).await, (1, 0));
+    assert_eq!(group_counts(t, GROUP).await, (0, 0));
+
+    let body = json!({"lineworks_user_id": "u-bug", "name": "不具合", "member": true});
+    assert_eq!(
+        call_with(&app, "PUT", &bug, &admin_h, Some(body))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(group_counts(t, BUG_GROUP).await, (1, 1));
+    let row =
+        json!({"lineworks_user_id": "u-bug", "name": "不具合", "member": true, "enabled": true});
+    assert_eq!(
+        call_with(&app, "GET", &bug, &admin_h, None).await.json()["recipients"],
+        json!([row])
+    );
+
+    // 既定・phone-unnamed は「着信の名前なし」のまま (ここではメンバーでない)
+    for path in [PATH.to_owned(), format!("{PATH}?group=phone-unnamed")] {
+        let got = call(&app, "GET", &path, Some(t), None).await;
+        assert_eq!(got.json()["recipients"][0]["member"], false);
+    }
+    let body = json!({"lineworks_user_id": "u-bug", "name": "", "member": true});
+    let unnamed = format!("{PATH}?group=phone-unnamed");
+    assert_eq!(
+        call(&app, "PUT", &unnamed, Some(t), Some(body))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(group_counts(t, GROUP).await, (1, 1));
+
+    // 外すのも「不具合報告」だけ
+    let body = json!({"lineworks_user_id": "u-bug", "name": "", "member": false});
+    assert_eq!(
+        call_with(&app, "PUT", &bug, &admin_h, Some(body))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(group_counts(t, BUG_GROUP).await, (1, 0));
+    assert_eq!(group_counts(t, GROUP).await, (1, 1));
+
+    // 候補も admin なら引ける
+    app.lineworks
+        .reply(200, br#"[{"user_id": "u-1", "user_name": "a"}]"#);
+    let got = call_with(
+        &app,
+        "GET",
+        &format!("{CANDIDATES}?group=bug-report"),
+        &admin_h,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (got.status, got.json()["users"][0]["user_id"].clone()),
+        (200, json!("u-1"))
+    );
+}
+
+/// `group=bug-report` は admin 以外 (role が違う・identity のヘッダーが無い = 席の鍵) は GET も PUT も候補も 403。何も作らない
+#[tokio::test]
+async fn bug_report_group_is_forbidden_for_non_admins() {
+    let app = app().await;
+    let t = tenant().await;
+    bot_config(t, "lineworks", true).await;
+    let body = json!({"lineworks_user_id": "u-x", "name": "x", "member": true});
+    let tenant_only = vec![("X-Tenant-ID", t.to_string())];
+    for headers in [
+        as_role(t, "viewer"),
+        as_role(t, "manager"),
+        as_role(t, ""),
+        tenant_only,
+    ] {
+        for (method, path, body) in [
+            ("GET", format!("{PATH}?group=bug-report"), None),
+            (
+                "PUT",
+                format!("{PATH}?group=bug-report"),
+                Some(body.clone()),
+            ),
+            ("GET", format!("{CANDIDATES}?group=bug-report"), None),
+        ] {
+            let got = call_with(&app, method, &path, &headers, body).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (403, json!({"error": "forbidden"}))
+            );
+        }
+    }
+    assert_eq!(group_counts(t, BUG_GROUP).await, (0, 0));
+    assert_eq!(counts(t).await, (0, 0));
+    assert!(app.lineworks.calls().is_empty());
+}
+
+/// 許可リストに無い group (大文字違い・空・alert-mail の値・重ねた group) は、admin でも 400 `invalid_group` で何も作らない
+#[tokio::test]
+async fn unknown_groups_are_rejected() {
+    let app = app().await;
+    let t = tenant().await;
+    bot_config(t, "lineworks", true).await;
+    let admin_h = as_role(t, "admin");
+    let body = json!({"lineworks_user_id": "u-x", "name": "x", "member": true});
+    for q in ["Bug-Report", "", "tenko-book", "x"] {
+        for (method, path, body) in [
+            ("GET", format!("{PATH}?group={q}"), None),
+            ("PUT", format!("{PATH}?group={q}"), Some(body.clone())),
+            ("GET", format!("{CANDIDATES}?group={q}"), None),
+        ] {
+            let got = call_with(&app, method, &path, &admin_h, body).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (400, json!({"error": "invalid_group"})),
+                "{method} {path}"
+            );
+        }
+    }
+    // 重ねた group は query が読めず 400 (本文は axum の文)
+    let twice = format!("{PATH}?group=bug-report&group=phone-unnamed");
+    assert_eq!(
+        call_with(&app, "GET", &twice, &admin_h, None).await.status,
+        400
+    );
+    assert_eq!(
+        call_with(&app, "PUT", &twice, &admin_h, Some(body))
+            .await
+            .status,
+        400
+    );
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT count(*) FROM alc_api.notify_groups WHERE tenant_id = $1",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0);
+    assert_eq!(counts(t).await, (0, 0));
+    assert!(app.lineworks.calls().is_empty());
+}

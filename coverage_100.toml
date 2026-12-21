@@ -29,6 +29,10 @@ path = "crates/notify/src/alert_mail.rs"
 [[files]]
 path = "crates/notify/src/lineworks_notice.rs"
 
+# 不具合の報告を報告者ごとの LINE WORKS のグループへ投稿する内部口 (tests/bug_report_db.rs。lineworks-worker はモック)
+[[files]]
+path = "crates/notify/src/bug_report.rs"
+
 # グループの口 (CRUD とメンバー)
 [[files]]
 path = "crates/notify/src/groups.rs"

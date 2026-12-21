@@ -4,6 +4,8 @@
 //! - [`groups`] — 宛先のグループの CRUD とメンバー (`/api/notify/groups`)
 //! - [`alert_mail`] — アルコール検知メールの宛先 (グループ「アルコール検知」とメールの宛先だけ) の狭い口 (`/api/notify/alert-mail`)
 //! - [`lineworks_notice`] — 名前の無い着信の LINE WORKS の知らせの宛先 (グループ「着信の名前なし」だけ) の狭い口 (`/api/notify/lineworks-notice`)
+//! - [`bug_report`] — 不具合の報告を報告者ごとの LINE WORKS のグループへ投稿する内部口 (`POST /api/internal/notify/bug-report`。
+//!   呼び手は alc-app の recorder の Service Binding。tenant の layer の中で、auth-worker の振り分け表には載せない)
 //! - [`line_config`] — LINE の設定 (`/api/notify/line-config`。秘密値は暗号化して保存)
 //! - [`channels`] — LINE WORKS の Bot が招かれたトークルームの一覧・削除・試し送信 (`/api/notify/lineworks/channels`)
 //! - [`lineworks`] — LINE WORKS の組織のメンバーとログイン状況 (`/api/notify/lineworks/users`・`/login-activity`)。
@@ -28,12 +30,13 @@
 //! tenant は auth-worker が付ける `X-Tenant-ID` (無い・UUID でない → 401。`alc_core_wasm::require_tenant_header`)。
 //! 例外は webhook の受け口 ([`line_webhook`]・[`lineworks_webhook`]) で、tenant のヘッダーを持たず、署名・bot_id から
 //! SECURITY DEFINER の関数で tenant を引く (tenant の layer の外に置く)。
-//! role の検査は rust にも無いので持たない (例外: 社員との結び付けの口は admin だけ)。
+//! role の検査は rust にも無いので持たない (例外: 社員との結び付けの口と、lineworks-notice の `group=bug-report` は admin だけ)。
 //!
 //! 失敗の応答は rust と同じ (宛先・グループ・line-config は本文なしの status、LINE WORKS の口は `{"error": ...}`)。ログは固定の語と DB のエラーの kind だけ (識別子・入力の値を出さない)。
 
 pub mod alert_mail;
 pub mod background;
+pub mod bug_report;
 pub mod channels;
 pub mod distribute;
 pub mod documents;
@@ -113,6 +116,7 @@ pub fn router() -> Router<NotifyState> {
         .merge(recompute::router())
         .merge(intake::upload_router())
         .merge(lineworks_webhook::router())
+        .merge(bug_report::router())
         .route_layer(middleware::from_fn(require_tenant_header))
         .merge(intake::ingest_router())
         .merge(line_webhook::router())

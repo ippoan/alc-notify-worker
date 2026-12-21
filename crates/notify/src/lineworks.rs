@@ -118,10 +118,28 @@ impl NotifyState {
         what: &str,
         req: LwRequest,
     ) -> Result<LwResponse, ApiError> {
-        let resp = self.lineworks.call(req).await.map_err(|LwUnreachable(l)| {
+        let resp = self.lineworks_reach(what, req).await?;
+        self.lineworks_check(what, resp)
+    }
+
+    /// lineworks-worker を呼ぶ (status は見ない)。届かない → 502
+    pub(crate) async fn lineworks_reach(
+        &self,
+        what: &str,
+        req: LwRequest,
+    ) -> Result<LwResponse, ApiError> {
+        self.lineworks.call(req).await.map_err(|LwUnreachable(l)| {
             (self.log)(&format!("notify: {what} failed: lineworks ({l})"));
             upstream_error()
-        })?;
+        })
+    }
+
+    /// 2xx でなければ [`relay_error`]
+    pub(crate) fn lineworks_check(
+        &self,
+        what: &str,
+        resp: LwResponse,
+    ) -> Result<LwResponse, ApiError> {
         if !(200..300).contains(&resp.status) {
             (self.log)(&format!(
                 "notify: {what} failed: lineworks (status {})",
@@ -133,7 +151,7 @@ impl NotifyState {
     }
 
     /// [`Self::lineworks_ok`] の本文を JSON で読む。読めない → 502
-    async fn lineworks_json<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn lineworks_json<T: serde::de::DeserializeOwned>(
         &self,
         what: &str,
         req: LwRequest,

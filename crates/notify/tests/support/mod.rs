@@ -240,6 +240,14 @@ impl MockLineworks {
         }));
     }
 
+    /// 次の 1 回だけの応答を本文付きで積む (積んだ順に返す)
+    pub fn then_reply_body(&self, status: u16, body: &str) {
+        self.queued.lock().unwrap().push_back(Ok(LwResponse {
+            status,
+            body: body.as_bytes().to_vec(),
+        }));
+    }
+
     /// 次からの応答を `status` と本文にする
     pub fn reply(&self, status: u16, body: &[u8]) {
         *self.reply.lock().unwrap() = Ok(LwResponse {

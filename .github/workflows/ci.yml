@@ -61,10 +61,10 @@ jobs:
       # テストの準備が流す SQL を ippoan/alc-migrations から取る (版は scripts/ALC_MIGRATIONS_REV)
       - run: bash scripts/fetch-migrations.sh
       - uses: taiki-e/install-action@cargo-llvm-cov
-      # tests/recipients_db.rs・lineworks_db.rs・distribute_db.rs・inbound_db.rs・documents_db.rs・background_db.rs・intake_db.rs・alert_mail_db.rs・lineworks_notice_db.rs (口から実 DB まで) と単体テストを計測つきで 1 回だけ走らせる。
+      # tests/recipients_db.rs・lineworks_db.rs・distribute_db.rs・inbound_db.rs・documents_db.rs・background_db.rs・intake_db.rs・alert_mail_db.rs・lineworks_notice_db.rs・bug_report_db.rs (口から実 DB まで) と単体テストを計測つきで 1 回だけ走らせる。
       # テストの target ごとに本数を固定する (減ったら落ちる。テストを足したらここの数も上げる)。
       # 接続文字列は runner の中の使い捨ての DB のもので、secret ではない。
-      - name: recipients_db + lineworks_db + distribute_db + inbound_db + documents_db + background_db + intake_db + alert_mail_db + lineworks_notice_db + Coverage 100% gate
+      - name: recipients_db + lineworks_db + distribute_db + inbound_db + documents_db + background_db + intake_db + alert_mail_db + lineworks_notice_db + bug_report_db + Coverage 100% gate
         env:
           NOTIFY_TEST_ADMIN_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
           CARGO_TERM_COLOR: never
@@ -91,7 +91,9 @@ jobs:
           awk '/Running tests\/alert_mail_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/notify-test.txt" \
             | grep -Eq '^test result: ok\. 11 passed; 0 failed; 0 ignored'
           awk '/Running tests\/lineworks_notice_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/notify-test.txt" \
-            | grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored'
+          awk '/Running tests\/bug_report_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/notify-test.txt" \
+            | grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored'
           # -p を付けないと直下の package (worker) だけが対象になり、報告が空になる
           cargo llvm-cov report --locked -p notify --text > "$RUNNER_TEMP/notify-cov.txt"
           bash scripts/check_coverage_100.sh --use-cache "$RUNNER_TEMP/notify-cov.txt"
