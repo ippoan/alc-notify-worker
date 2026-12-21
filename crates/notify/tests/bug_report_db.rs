@@ -436,7 +436,10 @@ async fn upstream_and_db_failures() {
     .await;
     assert_eq!(
         (got.status, got.json()),
-        (500, json!({"error": "save_failed"}))
+        (
+            500,
+            json!({"error": "internal_error", "message": "save_failed"})
+        )
     );
     assert_eq!(app.lineworks.calls().len(), before + 1);
     assert!(saved(t).await.is_empty());
@@ -493,7 +496,10 @@ async fn upstream_and_db_failures() {
     .await;
     assert_eq!(
         (got.status, got.json()),
-        (500, json!({"error": "lookup_failed"}))
+        (
+            500,
+            json!({"error": "internal_error", "message": "lookup_failed"})
+        )
     );
     let logs = app.logs();
     assert_eq!(logs.len(), 1);
