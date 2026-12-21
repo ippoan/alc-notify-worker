@@ -39,7 +39,7 @@ pub const EMPLOYEES_PATH: &str = "/api/notify/employees";
 pub const LINK_EMPLOYEES_PATH: &str = "/api/notify/recipients/link-employees-by-name";
 
 /// admin か (auth-worker が付ける `X-User-Role`)
-fn is_admin(auth_user: &Option<Extension<AuthUser>>) -> bool {
+pub(crate) fn is_admin(auth_user: &Option<Extension<AuthUser>>) -> bool {
     auth_user
         .as_ref()
         .is_some_and(|Extension(u)| u.role == "admin")
@@ -255,7 +255,7 @@ async fn update(
 }
 
 /// 403 `{"error":"forbidden"}`
-fn forbidden() -> Response {
+pub(crate) fn forbidden() -> Response {
     (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response()
 }
 

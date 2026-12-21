@@ -7,20 +7,26 @@
 //! | GET | `/api/notify/lineworks-notice/candidates` | 200 `{users: [{user_id, user_name}]}` (LINE WORKS のメンバー。失敗は [`crate::lineworks::relay_error`]) |
 //! | PUT | `/api/notify/lineworks-notice` | 204 (`{lineworks_user_id, name, member}`) |
 //!
-//! 「メンバー」はグループ [`PHONE_UNNAMED_GROUP`] に入っていること。扱う宛先は、送る側 (alc-tenko-worker) の条件と同じ
+//! 3 つの口とも `?group=` で扱うグループを選ぶ ([`NoticeQuery`]。この口専用の許可リストで、alert-mail のものとは別):
+//! 無し・`phone-unnamed` = [`PHONE_UNNAMED_GROUP`]、`bug-report` = [`BUG_REPORT_GROUP`] (不具合の報告を届ける LINE WORKS の
+//! グループの宛先。Refs ippoan/alc-app#1182)。ほか (空を含む) は 400 `invalid_group` で、DB に何も作らない。
+//! **`bug-report` は管理者 (`X-User-Role: admin`) だけ** (ほかは 403 `forbidden`。運行管理者席の鍵は `X-User-Role` を持たないので 403)。
+//!
+//! 「メンバー」はそのグループに入っていること。扱う宛先は、送る側 (alc-tenko-worker) の条件と同じ
 //! `lineworks_user_id IS NOT NULL` (provider は見ない)。
 //!
 //! - GET は、使える bot (`bot` = true) が在りグループが無ければグループだけを作る (宛先は入れない)。bot が無ければ作らない
 //! - PUT の `member: true` は、宛先が無ければ作ってグループに入れる (1 transaction)。在る宛先の名前・`enabled` は変えない。
 //!   `member: false` はグループから外すだけ (宛先は消さない。居ない人でも 204)
 //!
-//! auth-worker は運行管理者席の鍵にもこの口を開ける。**メール・電話番号を応答に載せない。** この Worker は role を見ない
-//! (crate の方針)。ログは固定の語だけ (名前・ID を出さない)。
+//! auth-worker は運行管理者席の鍵にもこの口を開ける。**メール・電話番号を応答に載せない。** role を見るのは `bug-report` だけ
+//! (rust に無い口で、誰の不具合の報告を誰が読むかを決めるため)。ログは固定の語だけ (名前・ID を出さない)。
 
 use alc_core_wasm::api_error::ApiError;
+use alc_core_wasm::AuthUser;
 use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -32,6 +38,7 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::alert_mail::{bad_request, sql as group_sql};
+use crate::recipients::{forbidden, is_admin};
 use crate::{lineworks, NotifyState};
 
 pub const LINEWORKS_NOTICE_PATH: &str = "/api/notify/lineworks-notice";
@@ -39,6 +46,30 @@ pub const CANDIDATES_PATH: &str = "/api/notify/lineworks-notice/candidates";
 
 /// 名前の無い着信の知らせの宛先のグループ (alc-tenko-worker の `phone_calls::NOTICE_GROUP` と同じ名前)
 pub const PHONE_UNNAMED_GROUP: &str = "着信の名前なし";
+
+/// 不具合の報告を届ける LINE WORKS のグループの宛先 ([`crate::bug_report`] が読む)。`?group=bug-report`
+pub const BUG_REPORT_GROUP: &str = "不具合報告";
+
+/// 3 つの口の query
+#[derive(Debug, Default, Deserialize)]
+pub struct NoticeQuery {
+    pub group: Option<String>,
+}
+
+impl NoticeQuery {
+    /// 扱うグループの名前。知らない `group` は 400 `invalid_group`、`bug-report` を admin 以外が引けば 403 `forbidden`
+    fn group(
+        &self,
+        auth_user: &Option<Extension<AuthUser>>,
+    ) -> Result<&'static str, Box<Response>> {
+        match self.group.as_deref() {
+            None | Some("phone-unnamed") => Ok(PHONE_UNNAMED_GROUP),
+            Some("bug-report") if is_admin(auth_user) => Ok(BUG_REPORT_GROUP),
+            Some("bug-report") => Err(Box::new(forbidden())),
+            Some(_) => Err(Box::new(bad_request("invalid_group"))),
+        }
+    }
+}
 
 pub mod sql {
     /// 使える bot が在るか (正本は alc-lineworks-worker の `BOT_CONFIG_FOR_TENANT` の条件)
@@ -105,7 +136,7 @@ pub fn router() -> Router<NotifyState> {
         .route(CANDIDATES_PATH, get(candidates))
 }
 
-async fn load(pg: &mut PgClient, tenant_id: Uuid) -> Result<Listing, Error> {
+async fn load(pg: &mut PgClient, tenant_id: Uuid, group: &'static str) -> Result<Listing, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let bot: bool = tx
@@ -115,15 +146,12 @@ async fn load(pg: &mut PgClient, tenant_id: Uuid) -> Result<Listing, Error> {
             if bot {
                 tx.execute_typed(
                     sql::CREATE_GROUP,
-                    &[(&tenant_id, Type::UUID), (&PHONE_UNNAMED_GROUP, Type::TEXT)],
+                    &[(&tenant_id, Type::UUID), (&group, Type::TEXT)],
                 )
                 .await?;
             }
             let rows = tx
-                .query_typed(
-                    sql::LIST,
-                    &[(&tenant_id, Type::UUID), (&PHONE_UNNAMED_GROUP, Type::TEXT)],
-                )
+                .query_typed(sql::LIST, &[(&tenant_id, Type::UUID), (&group, Type::TEXT)])
                 .await?;
             Ok(Listing {
                 bot,
@@ -145,6 +173,7 @@ async fn load(pg: &mut PgClient, tenant_id: Uuid) -> Result<Listing, Error> {
 async fn add(
     pg: &mut PgClient,
     tenant_id: Uuid,
+    group: &'static str,
     user_id: String,
     name: String,
 ) -> Result<(), Error> {
@@ -169,7 +198,7 @@ async fn add(
             let group_id: Uuid = tx
                 .query_typed_one(
                     group_sql::ENSURE_GROUP,
-                    &[(&tenant_id, Type::UUID), (&PHONE_UNNAMED_GROUP, Type::TEXT)],
+                    &[(&tenant_id, Type::UUID), (&group, Type::TEXT)],
                 )
                 .await?
                 .get(0);
@@ -184,7 +213,12 @@ async fn add(
     .await
 }
 
-async fn remove(pg: &mut PgClient, tenant_id: Uuid, user_id: String) -> Result<(), Error> {
+async fn remove(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    group: &'static str,
+    user_id: String,
+) -> Result<(), Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let found = tx
@@ -199,7 +233,7 @@ async fn remove(pg: &mut PgClient, tenant_id: Uuid, user_id: String) -> Result<(
                     group_sql::REMOVE_MEMBER,
                     &[
                         (&tenant_id, Type::UUID),
-                        (&PHONE_UNNAMED_GROUP, Type::TEXT),
+                        (&group, Type::TEXT),
                         (&id, Type::UUID),
                     ],
                 )
@@ -214,19 +248,37 @@ async fn remove(pg: &mut PgClient, tenant_id: Uuid, user_id: String) -> Result<(
 async fn list(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
-) -> Result<Json<Listing>, StatusCode> {
+    auth_user: Option<Extension<AuthUser>>,
+    Query(q): Query<NoticeQuery>,
+) -> Response {
+    let group = match q.group(&auth_user) {
+        Ok(g) => g,
+        Err(resp) => return *resp,
+    };
     let mut pg = state.pg.lock().await;
-    load(&mut pg, tenant.0)
-        .await
-        .map(Json)
-        .map_err(|e| state.db_fail("lineworks notice list", &e))
+    match load(&mut pg, tenant.0, group).await {
+        Ok(listing) => Json(listing).into_response(),
+        Err(e) => state.db_fail("lineworks notice list", &e).into_response(),
+    }
 }
 
 async fn candidates(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
-) -> Result<Json<Value>, ApiError> {
-    let users: Vec<Value> = lineworks::members(&state, tenant.0)
+    auth_user: Option<Extension<AuthUser>>,
+    Query(q): Query<NoticeQuery>,
+) -> Response {
+    if let Err(resp) = q.group(&auth_user) {
+        return *resp;
+    }
+    match candidate_users(&state, tenant.0).await {
+        Ok(users) => Json(users).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn candidate_users(state: &NotifyState, tenant_id: Uuid) -> Result<Value, ApiError> {
+    let users: Vec<Value> = lineworks::members(state, tenant_id)
         .await?
         .into_iter()
         .map(|m| {
@@ -234,14 +286,20 @@ async fn candidates(
             json!({ "user_id": m.user_id, "user_name": name })
         })
         .collect();
-    Ok(Json(json!({ "users": users })))
+    Ok(json!({ "users": users }))
 }
 
 async fn set_member(
     State(state): State<NotifyState>,
     Extension(tenant): Extension<TenantId>,
+    auth_user: Option<Extension<AuthUser>>,
+    Query(q): Query<NoticeQuery>,
     Json(input): Json<PutInput>,
 ) -> Response {
+    let group = match q.group(&auth_user) {
+        Ok(g) => g,
+        Err(resp) => return *resp,
+    };
     let user_id = input.lineworks_user_id.trim().to_owned();
     if user_id.is_empty() {
         return bad_request("lineworks_user_id_required");
@@ -249,9 +307,9 @@ async fn set_member(
     let mut pg = state.pg.lock().await;
     let done = if input.member {
         let name = name_or_id(Some(&input.name), &user_id);
-        add(&mut pg, tenant.0, user_id, name).await
+        add(&mut pg, tenant.0, group, user_id, name).await
     } else {
-        remove(&mut pg, tenant.0, user_id).await
+        remove(&mut pg, tenant.0, group, user_id).await
     };
     match done {
         Ok(()) => StatusCode::NO_CONTENT,
