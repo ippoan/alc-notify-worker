@@ -9,7 +9,7 @@
 //!
 //! 3 つの口とも `?group=` で扱うグループを選ぶ ([`NoticeQuery`]。この口専用の許可リストで、alert-mail のものとは別):
 //! 無し・`phone-unnamed` = [`PHONE_UNNAMED_GROUP`]、`bug-report` = [`BUG_REPORT_GROUP`] (不具合の報告を届ける LINE WORKS の
-//! グループの宛先。Refs ippoan/alc-app#1182)。ほか (空を含む) は 400 `invalid_group` で、DB に何も作らない。
+//! グループの宛先。Refs ippoan/alc-app#1182)、`tenko-sheet` = [`TENKO_SHEET_GROUP`] (運行管理者席でも使える)。ほか (空を含む) は 400 `invalid_group` で、DB に何も作らない。
 //! **`bug-report` は管理者 (`X-User-Role: admin`) だけ** (ほかは 403 `forbidden`。運行管理者席の鍵は `X-User-Role` を持たないので 403)。
 //!
 //! 「メンバー」はそのグループに入っていること。扱う宛先は、送る側 (alc-tenko-worker) の条件と同じ
@@ -50,6 +50,9 @@ pub const PHONE_UNNAMED_GROUP: &str = "着信の名前なし";
 /// 不具合の報告を届ける LINE WORKS のグループの宛先 ([`crate::bug_report`] が読む)。`?group=bug-report`
 pub const BUG_REPORT_GROUP: &str = "不具合報告";
 
+/// 点呼簿の振り分けの 13 時の知らせの宛先 (alc-tenko-worker の `sheet_runs::NOTICE_GROUP` と同じ名前)。`?group=tenko-sheet`
+pub const TENKO_SHEET_GROUP: &str = "点呼簿の振り分け";
+
 /// 3 つの口の query
 #[derive(Debug, Default, Deserialize)]
 pub struct NoticeQuery {
@@ -64,6 +67,7 @@ impl NoticeQuery {
     ) -> Result<&'static str, Box<Response>> {
         match self.group.as_deref() {
             None | Some("phone-unnamed") => Ok(PHONE_UNNAMED_GROUP),
+            Some("tenko-sheet") => Ok(TENKO_SHEET_GROUP),
             Some("bug-report") if is_admin(auth_user) => Ok(BUG_REPORT_GROUP),
             Some("bug-report") => Err(Box::new(forbidden())),
             Some(_) => Err(Box::new(bad_request("invalid_group"))),

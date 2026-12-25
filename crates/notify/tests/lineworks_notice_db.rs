@@ -346,6 +346,25 @@ async fn bug_report_group_is_separate_for_admins() {
     );
 }
 
+/// `group=tenko-sheet` は「点呼簿の振り分け」を読み書きし、「着信の名前なし」とは別。席の鍵 (identity のヘッダーが無い) でも使える
+#[tokio::test]
+async fn tenko_sheet_group_is_separate_and_open_to_the_seat() {
+    const SHEET_GROUP: &str = "点呼簿の振り分け";
+    let app = app().await;
+    let t = tenant().await;
+    bot_config(t, "lineworks", true).await;
+    let sheet = format!("{PATH}?group=tenko-sheet");
+    for (member, count) in [(true, 1), (false, 0)] {
+        let body = json!({"lineworks_user_id": "u-sheet", "name": "点呼簿", "member": member});
+        let got = call(&app, "PUT", &sheet, Some(t), Some(body)).await;
+        assert_eq!(got.status, 204);
+        assert_eq!(group_counts(t, SHEET_GROUP).await, (1, count));
+        let got = call(&app, "GET", &sheet, Some(t), None).await.json();
+        assert_eq!(got["recipients"][0]["member"], member);
+    }
+    assert_eq!(group_counts(t, GROUP).await, (0, 0));
+}
+
 /// `group=bug-report` は admin 以外 (role が違う・identity のヘッダーが無い = 席の鍵) は GET も PUT も候補も 403。何も作らない
 #[tokio::test]
 async fn bug_report_group_is_forbidden_for_non_admins() {
